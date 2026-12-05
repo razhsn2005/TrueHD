@@ -1,0 +1,23 @@
+thd - independent Dolby TrueHD (MLP) codec
+
+This product is not affiliated with, endorsed by, or certified by Dolby
+Laboratories. "Dolby", "Dolby TrueHD" and "Dolby Atmos" are trademarks of
+Dolby Laboratories.
+
+Bitstream knowledge sources (no source code from these projects is included):
+
+* Dolby Laboratories, "Dolby TrueHD (MLP) High-Level Bitstream Description",
+  7 February 2018 (public document). External bitstream syntax, CRC
+  definitions, presentation tables.
+
+* FFmpeg libavcodec (mlpdec.c and related files), LGPL-2.1-or-later.
+  Used as an independent reverse-engineered reference for the 0x31EA/0x31EB
+  substream syntax and as an external test oracle (invoked as a separate
+  process, never linked).
+
+* truehd crate (https://github.com/truehdd/truehdd), Apache License 2.0.
+  Facts about the 0x31EC (16-channel) matrix syntax, restart-header DRC
+  sub-fields, restart reset rules, matrix arithmetic precision and noise
+  generation were learned from reading its source. The crate's own comments
+  indicate it was derived from disassembly of a commercial decoder. Any
+  numeric tables taken from it are marked at their point of use.

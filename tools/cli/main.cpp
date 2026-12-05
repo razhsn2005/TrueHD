@@ -1,40 +1,395 @@
-// thd-cli - command-line front end. Day 2 provides `scan`; later days add
-// info, verify, inspect, decode, encode, render.
+// thd-cli - command-line front end.
+//   scan     access-unit framing and check words
+//   info     stream configuration, presentations, integrity, timing summary
+//   verify   all structural checks; exit status 0 only if everything passes
+//   inspect  per access unit / substream / block listing (--detailed for blocks)
+// decode, encode and render are added on later days.
+#include <cinttypes>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
-#include "stream.hpp"
+#include "parser.hpp"
+#include "presentation.hpp"
 
 namespace {
 
+using namespace thd;
+
 int usage() {
     std::fprintf(stderr,
-                 "usage: thd-cli scan <file.thd|->   list access units and check words\n");
+                 "usage:\n"
+                 "  thd-cli info    <file|->\n"
+                 "  thd-cli verify  <file|->\n"
+                 "  thd-cli inspect <file|-> [--detailed]\n"
+                 "  thd-cli scan    <file|->\n");
     return 2;
 }
 
-int cmd_scan(const char* path) {
-    std::FILE* f = std::strcmp(path, "-") == 0 ? stdin : std::fopen(path, "rb");
-    if (!f) {
+std::FILE* open_input(const char* path) {
+    if (std::strcmp(path, "-") == 0)
+        return stdin;
+    std::FILE* f = std::fopen(path, "rb");
+    if (!f)
         std::perror(path);
+    return f;
+}
+
+unsigned long long ull(uint64_t v) { return static_cast<unsigned long long>(v); }
+
+// Drive a StreamParser over a file, invoking fn for each access unit.
+template <class Fn>
+bool run_parser(const char* path, StreamParser& p, Fn&& fn) {
+    std::FILE* f = open_input(path);
+    if (!f)
+        return false;
+    std::vector<unsigned char> buf(1 << 16);
+    ParsedAccessUnit pu;
+    std::size_t n;
+    while ((n = std::fread(buf.data(), 1, buf.size(), f)) > 0) {
+        p.push(std::span(buf.data(), n));
+        while (p.next(pu) == Status::Ok)
+            fn(pu);
+    }
+    p.finish();
+    while (p.next(pu) == Status::Ok)
+        fn(pu);
+    if (f != stdin)
+        std::fclose(f);
+    return true;
+}
+
+std::string join_labels(const std::vector<ChannelLabel>& v) {
+    std::string s;
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        if (i)
+            s += ' ';
+        s += to_string(v[i]);
+    }
+    return s;
+}
+
+std::string substream_list(uint8_t mask) {
+    std::string s;
+    for (unsigned i = 0; i < 4; ++i)
+        if (mask & (1u << i)) {
+            if (!s.empty())
+                s += '+';
+            s += std::to_string(i);
+        }
+    return s;
+}
+
+int dialnorm_lkfs(unsigned v) { return v == 0 ? -31 : -static_cast<int>(v); }
+
+struct Summary {
+    std::array<uint16_t, 4> sync_words{};
+    std::array<unsigned, 4> channels{};
+    std::array<int, 4> max_bits{-1, -1, -1, -1};
+    uint64_t extra_units = 0, extra_padding_units = 0;
+    uint64_t lossless_seen = 0;
+};
+
+void collect(Summary& s, const ParsedAccessUnit& pu) {
+    for (unsigned i = 0; i < pu.au.info.substreams; ++i) {
+        if (pu.seg[i].has_restart) {
+            s.sync_words[i] = pu.seg[i].restart.sync_word;
+            s.channels[i] = pu.seg[i].restart.channels();
+            s.max_bits[i] = pu.seg[i].restart.max_bits;
+        }
+    }
+    if (pu.au.info.extra.present) {
+        ++s.extra_units;
+        if (pu.au.info.extra.padding_only)
+            ++s.extra_padding_units;
+    }
+}
+
+void print_integrity(const ParseStats& s, const SplitterStats& fs) {
+    std::printf("Integrity:\n");
+    std::printf("  check_nibble failures        %llu\n", ull(s.check_nibble_failures));
+    std::printf("  major sync CRC failures      %llu\n", ull(s.major_sync_crc_failures));
+    std::printf("  substream parity failures    %llu\n", ull(s.substream_parity_failures));
+    std::printf("  substream CRC failures       %llu\n", ull(s.substream_crc_failures));
+    std::printf("  restart header CRC failures  %llu (of %llu restart headers)\n", ull(s.restart_crc_failures),
+                ull(s.restart_headers));
+    std::printf("  EXTRA_DATA framing failures  %llu\n", ull(s.extra_data_failures));
+    std::printf("  segment parse failures       %llu (of %llu segments, %llu blocks)\n", ull(s.segments_failed),
+                ull(s.segments), ull(s.blocks));
+    std::printf("  bytes skipped / resyncs      %llu / %llu   truncated tail %llu bytes\n", ull(fs.bytes_skipped),
+                ull(fs.resyncs), ull(fs.truncated_tail_bytes));
+    for (unsigned i = 0; i < s.issue_counts.size(); ++i)
+        if (s.issue_counts[i])
+            std::printf("  %s %-52s %llu\n", mlp::is_hard(static_cast<mlp::Issue>(i)) ? "ERROR" : "warn ",
+                        mlp::to_string(static_cast<mlp::Issue>(i)), ull(s.issue_counts[i]));
+}
+
+int cmd_info(const char* path) {
+    StreamParser p;
+    Summary sum;
+    if (!run_parser(path, p, [&](const ParsedAccessUnit& pu) { collect(sum, pu); }))
+        return 1;
+    const MajorSyncInfo* m = p.first_major();
+    if (!m) {
+        std::printf("No Dolby TrueHD (FBA) major sync found.\n");
         return 1;
     }
-    thd::AccessUnitSplitter sp;
-    thd::AccessUnit u;
+    const ParseStats& s = p.stats();
+    const unsigned fs = sampling_rate_hz(m->format_info.audio_sampling_frequency);
+    const unsigned spau = samples_per_access_unit(m->format_info.audio_sampling_frequency);
+    const double seconds = fs ? static_cast<double>(s.samples) / fs : 0.0;
+
+    std::printf("File:               %s\n", path);
+    std::printf("Codec:              Dolby TrueHD (MLP, FBA syntax)\n");
+    std::printf("Sampling frequency: %u Hz (audio_sampling_frequency=%u)\n", fs, m->format_info.audio_sampling_frequency);
+    std::printf("Access unit:        %u samples\n", spau);
+    std::printf("Substreams:         %u  [restart sync:", m->substreams);
+    for (unsigned i = 0; i < m->substreams; ++i)
+        std::printf(" %04X", sum.sync_words[i]);
+    std::printf("]  [coded channels:");
+    for (unsigned i = 0; i < m->substreams; ++i)
+        std::printf(" %u", sum.channels[i]);
+    std::printf("]\n");
+    std::printf("Data rate:          %s, declared peak %.1f kbit/s (peak_data_rate=%u)\n",
+                m->variable_rate ? "variable" : "constant", m->peak_data_rate / 16.0 * fs / 1000.0, m->peak_data_rate);
+    if (seconds > 0)
+        std::printf("                    measured average %.1f kbit/s\n", s.bytes * 8.0 / seconds / 1000.0);
+    std::printf("Bit depth:          not signalled by TrueHD; restart header max_bits:");
+    for (unsigned i = 0; i < m->substreams; ++i)
+        std::printf(" %d", sum.max_bits[i]);
+    std::printf(" (semantics unpublished; measured depth needs decoding, Day 4)\n");
+    std::printf("Flags:              0x%04X%s\n", m->flags, m->constant_fifo_delay() ? " (constant FIFO delay)" : "");
+
+    std::printf("Presentations:\n");
+    const auto pres = describe_presentations(*m, p.first_substream0_mono());
+    for (const auto& pr : pres) {
+        if (!pr.present && !(pr.kind == PresentationKind::Ch16 && (m->substream_info & 0x80)))
+            continue;
+        std::printf("  %-5s substream%s %-7s %2zu ch: %-40s  [%s]", to_string(pr.kind),
+                    pr.substream_mask & (pr.substream_mask - 1) ? "s" : " ", substream_list(pr.substream_mask).c_str(),
+                    pr.channels.size(), join_labels(pr.channels).c_str(), pr.content.c_str());
+        std::printf("  dialnorm %d LKFS", dialnorm_lkfs(pr.dialogue_norm));
+        if (!pr.present) std::printf("  (NOT PRESENT: substreams missing)");
+        if (!pr.legal || !pr.consistent) std::printf("  INVALID: %s", pr.note.c_str());
+        std::printf("\n");
+    }
+    // Cross-check coded channel counts against the signalled presentations.
+    for (const auto& pr : pres) {
+        if (!pr.present || pr.copy)
+            continue;
+        const unsigned coded = sum.channels[pr.top_substream];
+        if (coded && coded != pr.channels.size())
+            std::printf("  NOTE: %s presentation lists %zu channels; substream %u restart header codes %u\n",
+                        to_string(pr.kind), pr.channels.size(), pr.top_substream, coded);
+    }
+
+    std::printf("Dolby Atmos:        ");
+    if (m->substream_info & 0x80) {
+        const auto& p16 = pres[3];
+        unsigned objects = m->sixteen_ch ? m->sixteen_ch->dynamic_object_count() : 0;
+        std::printf("16-ch presentation SIGNALLED (%zu channels, %u dynamic objects).\n", p16.channels.size(), objects);
+        std::printf("                    Object audio decoding and object metadata: NOT IMPLEMENTED (Day 6).\n"
+                    "                    Atmos content has NOT been decoded or verified.\n");
+    } else {
+        std::printf("no 16-ch presentation signalled\n");
+    }
+    std::printf("EXTRA_DATA:         present in %llu access units (%llu padding only); payload not interpreted yet\n",
+                ull(sum.extra_units), ull(sum.extra_padding_units));
+
+    std::printf("Access units:       %llu (%llu major syncs, interval %u..%u, %llu violations)\n", ull(s.units),
+                ull(s.major_syncs), s.min_major_interval, s.max_major_interval, ull(s.major_interval_violations));
+    std::printf("Duration:           %.3f s (%llu samples)%s\n", seconds, ull(s.samples),
+                s.terminator_seen ? "  [stream terminator present]" : "");
+    if (auto& ts = p.smpte_timestamp())
+        std::printf("SMPTE timestamp:    %02u:%02u:%02u:%02u +%u samples\n", ts->hours, ts->minutes, ts->seconds,
+                    ts->frames, ts->samples);
+    const TimingStats& t = s.timing;
+    if (t.valid && fs) {
+        std::printf("Timing:             input->output delay %lld..%lld samples (%.2f..%.2f ms)\n",
+                    static_cast<long long>(t.min_delay), static_cast<long long>(t.max_delay), t.min_delay * 1000.0 / fs,
+                    t.max_delay * 1000.0 / fs);
+        std::printf("                    FIFO model max occupancy %zu bytes (minimum required buffer 120000)\n",
+                    t.max_fifo_bytes);
+        std::printf("                    peak instantaneous rate %.3f bits/sample = %.0f kbit/s (declared %.0f, FBA limit 18000)\n",
+                    t.max_rate_bits_per_sample, t.max_rate_bits_per_sample * fs / 1000.0,
+                    m->peak_data_rate / 16.0 * fs / 1000.0);
+    }
+    print_integrity(s, p.framing_stats());
+    return 0;
+}
+
+int cmd_verify(const char* path) {
+    StreamParser p;
+    Summary sum;
+    if (!run_parser(path, p, [&](const ParsedAccessUnit& pu) { collect(sum, pu); }))
+        return 1;
+    const ParseStats& s = p.stats();
+    const auto& fs = p.framing_stats();
+    const TimingStats& t = s.timing;
+    int failures = 0;
+    auto check = [&](bool ok, const char* what, const std::string& detail = {}) {
+        std::printf("[%s] %s%s%s\n", ok ? " OK " : "FAIL", what, detail.empty() ? "" : ": ", detail.c_str());
+        if (!ok)
+            ++failures;
+    };
+    auto info = [&](bool ok, const char* what, const std::string& detail = {}) {
+        std::printf("[%s] %s%s%s\n", ok ? " OK " : "WARN", what, detail.empty() ? "" : ": ", detail.c_str());
+    };
+    const MajorSyncInfo* m = p.first_major();
+    check(m != nullptr, "TrueHD (FBA) major sync found");
+    if (!m)
+        return 1;
+    check(s.units > 0, "access units framed", std::to_string(s.units));
+    check(fs.resyncs == 0, "no loss of synchronisation", std::to_string(fs.resyncs) + " resyncs");
+    info(fs.bytes_skipped == 0, "no bytes outside access units", std::to_string(fs.bytes_skipped) + " skipped");
+    info(fs.truncated_tail_bytes == 0, "stream ends on an access unit boundary",
+         std::to_string(fs.truncated_tail_bytes) + " trailing bytes");
+    check(s.check_nibble_failures == 0, "check_nibble (S1 4.1.1)");
+    check(s.major_sync_crc_failures == 0, "major_sync_info_CRC (S1 4.2.10)");
+    check(s.substream_parity_failures == 0, "substream_parity (S1 4.6.6)");
+    check(s.substream_crc_failures == 0, "substream_CRC (S1 4.6.7)");
+    check(s.extra_data_failures == 0, "EXTRA_DATA length/parity (S1 4.8)");
+    check(s.restart_crc_failures == 0, "restart_header_CRC (S1 4.7.2)",
+          std::to_string(s.restart_headers) + " restart headers");
+    check(s.segments_failed == 0, "every substream segment parses to its exact length",
+          std::to_string(s.segments) + " segments, " + std::to_string(s.blocks) + " blocks");
+    uint64_t soft = 0;
+    for (unsigned i = 0; i < s.issue_counts.size(); ++i)
+        if (!mlp::is_hard(static_cast<mlp::Issue>(i)))
+            soft += s.issue_counts[i];
+    info(soft == 0, "no constraint warnings", std::to_string(soft));
+    check(s.major_interval_violations == 0, "major sync interval 8..128 units (S1 2.5)");
+    check(t.output_timing_mismatch_substreams == 0, "output_timing equal across substreams (S1 2.7)");
+    info(t.output_timing_discontinuities == 0, "output_timing continuous across restarts",
+         std::to_string(t.output_timing_discontinuities) + " splice/branch points");
+    check(t.negative_delay_units == 0, "every access unit arrives before its output time");
+    check(t.input_timing_nonmonotonic == 0, "input_timing monotonic");
+    check(t.max_fifo_bytes <= 120000, "FIFO model occupancy <= 120000 bytes (S1 2.7)", std::to_string(t.max_fifo_bytes));
+    check(t.rate_over_limit == 0, "peak rate <= 18 Mbit/s (S1 2.7)");
+    info(t.rate_over_declared == 0, "peak rate <= declared peak_data_rate",
+         std::to_string(t.rate_over_declared) + " units over");
+    const auto pres = describe_presentations(*m, p.first_substream0_mono());
+    for (const auto& pr : pres) {
+        if (!pr.present && pr.kind != PresentationKind::Ch16)
+            continue;
+        if (pr.kind == PresentationKind::Ch16 && !(m->substream_info & 0x80))
+            continue;
+        std::string d = std::to_string(pr.channels.size()) + " ch";
+        bool ok = pr.legal && pr.consistent;
+        if (pr.present && !pr.copy && sum.channels[pr.top_substream] &&
+            sum.channels[pr.top_substream] != pr.channels.size()) {
+            ok = false;
+            d += ", but substream " + std::to_string(pr.top_substream) + " codes " +
+                 std::to_string(sum.channels[pr.top_substream]);
+        }
+        if (!pr.note.empty())
+            d += " (" + pr.note + ")";
+        const std::string what = std::string(to_string(pr.kind)) + " presentation metadata consistent";
+        check(ok, what.c_str(), d);
+    }
+    std::printf("[INFO] audio reconstruction and lossless_check: not performed by verify yet (Day 4)\n");
+    if (m->substream_info & 0x80)
+        std::printf("[INFO] Atmos object audio/metadata: not decoded (Day 6); only the 16-ch presentation's "
+                    "structure was verified\n");
+    std::printf("%s\n", failures ? "VERIFY FAILED" : "VERIFY PASSED (structural)");
+    return failures ? 1 : 0;
+}
+
+int cmd_inspect(const char* path, bool detailed) {
+    StreamParser p;
+    const bool ok = run_parser(path, p, [&](const ParsedAccessUnit& pu) {
+        const auto& i = pu.au.info;
+        std::printf("AU %llu @%llu len=%zu in=%llu out=%s%lld %s", ull(pu.au.index), ull(pu.au.stream_offset),
+                    i.length_bytes, ull(pu.input_time), pu.output_time_known ? "" : "?",
+                    static_cast<long long>(pu.output_time), i.is_major_sync ? "MAJOR" : "minor");
+        if (i.extra.present)
+            std::printf(" extra=%zuB%s", i.extra.length, i.extra.padding_only ? "(pad)" : "");
+        if (pu.au.status != Status::Ok)
+            std::printf(" !%s", to_string(pu.au.status));
+        std::printf("\n");
+        for (unsigned k = 0; k < i.substreams; ++k) {
+            const auto& sg = pu.seg[k];
+            const auto& st = p.substream(k);
+            std::printf("  ss%u %4zuB blocks=%zu samples=%u%s%s", k, i.seg[k].length, sg.blocks.size(), sg.samples,
+                        sg.parsed ? "" : " PARSE-FAILED", sg.terminator ? " TERMINATOR" : "");
+            if (sg.zero_samples_indicated)
+                std::printf(" zero_samples=%u", sg.zero_samples);
+            if (sg.has_restart) {
+                const auto& r = sg.restart;
+                std::printf(" | restart %04X out=%u ch=%u..%u mat=%u noise_shift=%u seed=0x%06X max_shift=%d "
+                            "max_lsbs=%u max_bits=%u/%u ep=%d lossless=0x%02X crc=%s assign=",
+                            r.sync_word, r.output_timing, r.min_chan, r.max_chan, r.max_matrix_chan, r.noise_shift,
+                            r.noise_seed, r.max_shift, r.max_lsbs, r.max_bits, r.max_bits_2, r.error_protect,
+                            r.lossless_check, r.crc_ok() ? "ok" : "BAD");
+                for (unsigned c = 0; c <= r.max_matrix_chan; ++c)
+                    std::printf("%s%u", c ? "," : "", r.ch_assign[c]);
+            }
+            for (auto is : sg.issues)
+                std::printf(" [%s]", mlp::to_string(is));
+            std::printf("\n");
+            if (!detailed)
+                continue;
+            for (std::size_t b = 0; b < sg.blocks.size(); ++b) {
+                const auto& bi = sg.blocks[b];
+                std::printf("    block %zu @bit%zu size=%u data=%zub%s%s", b, bi.bit_offset, bi.blocksize, bi.data_bits,
+                            bi.has_header ? " hdr" : "", bi.has_restart ? "+restart" : "");
+                if (bi.changed) {
+                    std::printf(" changed:");
+                    if (bi.changed & mlp::kParamPresence) std::printf(" presence");
+                    if (bi.changed & mlp::kParamBlockSize) std::printf(" blocksize");
+                    if (bi.changed & mlp::kParamMatrix) std::printf(" matrix");
+                    if (bi.changed & mlp::kParamOutputShift) std::printf(" outshift");
+                    if (bi.changed & mlp::kParamQuantStep) std::printf(" quant");
+                }
+                if (bi.channels_changed)
+                    std::printf(" chparams=0x%04X", bi.channels_changed);
+                std::printf("\n");
+            }
+            if (sg.has_restart || (pu.au.index == 0)) {
+                const auto& m = st.matrix;
+                for (unsigned q = 0; q < m.count; ++q) {
+                    std::printf("    matrix %u -> ch%u frac=%u bypass_bits=%u noise_shift=%u cf_shift=%d mask=0x%04X coeff(2^-18):",
+                                q, m.out_ch[q], m.frac_bits[q], m.bypass_bits[q], m.noise_shift[q], m.cf_shift[q],
+                                m.cf_mask[q]);
+                    const unsigned nsrc = st.rh.max_matrix_chan + 1 + (st.rh.noise_type() ? 0 : 2);
+                    for (unsigned c = 0; c < nsrc; ++c)
+                        std::printf(" %d", m.coeff[q][c]);
+                    std::printf("\n");
+                }
+                for (unsigned c = st.rh.min_chan; c <= st.rh.max_chan; ++c) {
+                    const auto& cp = st.ch[c];
+                    std::printf("    ch%u fir=%u iir=%u shift=%u cb=%u lsbs=%u off=%d quant=%u outshift=%d\n", c,
+                                cp.fir.order, cp.iir.order, cp.fir.shift, cp.codebook, cp.huff_lsbs, cp.huff_offset,
+                                st.quant_step[c], st.output_shift[c]);
+                }
+            }
+        }
+    });
+    if (!ok)
+        return 1;
+    print_integrity(p.stats(), p.framing_stats());
+    return 0;
+}
+
+int cmd_scan(const char* path) {
+    std::FILE* f = open_input(path);
+    if (!f)
+        return 1;
+    AccessUnitSplitter sp;
+    AccessUnit u;
     std::vector<unsigned char> buf(1 << 16);
     auto drain = [&] {
-        while (sp.next(u) == thd::Status::Ok) {
+        while (sp.next(u) == Status::Ok) {
             const auto& i = u.info;
-            std::printf("AU %6llu @%-9llu len=%5zu t_in=%5u %s subs=%u [",
-                        static_cast<unsigned long long>(u.index), static_cast<unsigned long long>(u.stream_offset),
+            std::printf("AU %6llu @%-9llu len=%5zu t_in=%5u %s subs=%u [", ull(u.index), ull(u.stream_offset),
                         i.length_bytes, i.input_timing, i.is_major_sync ? "MAJOR" : "minor", i.substreams);
             for (unsigned k = 0; k < i.substreams; ++k)
                 std::printf("%s%zu%s", k ? " " : "", i.seg[k].length,
                             i.seg[k].crc_present ? (i.seg[k].parity_ok() && i.seg[k].crc_ok() ? "" : "!") : "-");
             std::printf("] extra=%zu%s %s\n", i.extra.length,
                         i.extra.present ? (i.extra.padding_only ? "(pad)" : (i.extra.parity_ok() ? "(ok)" : "(BAD)")) : "",
-                        u.status == thd::Status::Ok ? "" : thd::to_string(u.status));
+                        u.status == Status::Ok ? "" : to_string(u.status));
         }
     };
     std::size_t n;
@@ -49,9 +404,8 @@ int cmd_scan(const char* path) {
     const auto& s = sp.stats();
     std::printf("units=%llu major_syncs=%llu bytes=%llu skipped=%llu resyncs=%llu check_failures=%llu "
                 "truncated_tail=%llu\n",
-                static_cast<unsigned long long>(s.units), static_cast<unsigned long long>(s.major_syncs), static_cast<unsigned long long>(s.bytes_in),
-                static_cast<unsigned long long>(s.bytes_skipped), static_cast<unsigned long long>(s.resyncs),
-                static_cast<unsigned long long>(s.check_failures), static_cast<unsigned long long>(s.truncated_tail_bytes));
+                ull(s.units), ull(s.major_syncs), ull(s.bytes_in), ull(s.bytes_skipped), ull(s.resyncs),
+                ull(s.check_failures), ull(s.truncated_tail_bytes));
     return s.check_failures || s.resyncs ? 1 : 0;
 }
 
@@ -60,7 +414,10 @@ int cmd_scan(const char* path) {
 int main(int argc, char** argv) {
     if (argc < 3)
         return usage();
-    if (std::strcmp(argv[1], "scan") == 0)
-        return cmd_scan(argv[2]);
+    const std::string cmd = argv[1];
+    if (cmd == "info") return cmd_info(argv[2]);
+    if (cmd == "verify") return cmd_verify(argv[2]);
+    if (cmd == "inspect") return cmd_inspect(argv[2], argc > 3 && std::strcmp(argv[3], "--detailed") == 0);
+    if (cmd == "scan") return cmd_scan(argv[2]);
     return usage();
 }

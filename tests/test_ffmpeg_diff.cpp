@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <string>
 
+#include "parser.hpp"
+#include "presentation.hpp"
 #include "stream.hpp"
 #include "thd_test.hpp"
 #include "vectors.hpp"
@@ -67,6 +69,40 @@ TEST_CASE("ffmpeg_diff", "access_unit_count_matches_ffprobe") {
         std::printf("  %-28s ffprobe packets=%lu  ours=%lu  (tail %llu bytes)\n", v.file, ff_packets, ours,
                     static_cast<unsigned long long>(sp.stats().truncated_tail_bytes));
         CHECK_EQ(ours, ff_packets);
+        ++compared;
+    }
+    if (!compared)
+        SKIP("no vectors present");
+}
+
+TEST_CASE("ffmpeg_diff", "default_channel_count_matches_ffprobe") {
+    // FFmpeg outputs the largest presentation it supports (up to 8 channels).
+    std::string ver;
+    if (!run_capture(ffprobe() + " -hide_banner -version", ver))
+        SKIP("ffprobe not available (set THD_FFPROBE)");
+    int compared = 0;
+    for (const auto& v : thdtest::kTrueHdVectors) {
+        const std::string path = thdtest::vector_path(v.file);
+        std::vector<unsigned char> data;
+        if (!thdtest::read_file(path, data))
+            continue;
+        std::string out;
+        REQUIRE(run_capture(ffprobe() + " -v error -f truehd -select_streams a:0 -show_entries stream=channels "
+                            "-of csv=p=0 \"" + path + "\"", out));
+        const unsigned long ff = std::strtoul(out.c_str(), nullptr, 10);
+        thd::StreamParser p;
+        p.push(data);
+        p.finish();
+        thd::ParsedAccessUnit pu;
+        while (p.next(pu) == thd::Status::Ok) {}
+        REQUIRE(p.first_major() != nullptr);
+        const auto pres = thd::describe_presentations(*p.first_major(), p.first_substream0_mono());
+        std::size_t ours = 0;
+        for (unsigned k = 0; k < 3; ++k)
+            if (pres[k].present)
+                ours = pres[k].channels.size();
+        std::printf("  %-28s ffprobe channels=%lu  ours (largest of 2/6/8-ch)=%zu\n", v.file, ff, ours);
+        CHECK_EQ(ours, ff);
         ++compared;
     }
     if (!compared)

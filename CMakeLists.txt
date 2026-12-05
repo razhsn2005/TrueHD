@@ -61,7 +61,10 @@ add_library(thd_core STATIC
   src/core/status.cpp
   src/core/major_sync.cpp
   src/core/access_unit.cpp
-  src/core/stream.cpp)
+  src/core/stream.cpp
+  src/core/mlp_syntax.cpp
+  src/core/presentation.cpp
+  src/core/parser.cpp)
 target_include_directories(thd_core PUBLIC src/core)
 target_link_libraries(thd_core PUBLIC thd_crc PRIVATE thd_warnings)
 

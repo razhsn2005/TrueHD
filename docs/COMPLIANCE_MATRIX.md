@@ -13,7 +13,7 @@ Status keys:
 
 Source keys refer to `docs/FEASIBILITY.md` §2.
 
-Last updated: Day 2 (2026-12-05). Toolchain: C++20/C17, MinGW-w64 GCC 16.2, CMake.
+Last updated: Day 3 (2026-12-05). Toolchain: C++20/C17, MinGW-w64 GCC 16.2, CMake.
 
 "Independent vectors" = the four FBA streams from the FFmpeg FATE suite (`atmos.thd`, `truehd_5.1.raw`, `ticket-1726-monocut.thd`, `spdifenc-branch-padding.thd`), produced by commercial encoders.
 
@@ -24,25 +24,25 @@ Last updated: Day 2 (2026-12-05). Toolchain: C++20/C17, MinGW-w64 GCC 16.2, CMak
 | 3 | Major sync (format_sync, format_info, signature, flags, rate, substreams) | S1 §4.2 | IV (syntax) / PI (semantics) | All fields parsed; sampling rate matches ffprobe; presentation semantics are Day 3 |
 | 4 | Major sync CRC-16 | S1 §4.2.10 | IV | All 225 major syncs in the independent vectors verify |
 | 5 | channel_meaning (2/6/8-ch) | S1 §4.3 | IU | Parsed; values not yet cross-checked against another implementation |
-| 6 | 16ch_channel_meaning | S1 §4.4 | IU | Parsed (synthetic test); `atmos.thd` carries it, values not yet cross-checked |
+| 6 | 16ch_channel_meaning | S1 §4.4 | IU (consistent) | `atmos.thd`: 12 channels = LFE + 11 objects, matching the 12 channels coded by substream 3; no independent tool reports these fields |
 | 7 | Substream directory, DRC extra word | S1 §4.5 | IV (directory) / IU (DRC word) | End pointers and restart_nonexistent consistent on every independent unit; no vector uses the DRC word |
-| 8 | Substream segment, terminators, zero_samples | S1 §4.6 | NI | |
+| 8 | Substream segment, terminators, zero_samples | S1 §4.6 | IV (segments) / IU (terminators) | 8 982 independent segments end exactly at their boundary; no independent vector contains a terminator |
 | 9 | Substream parity / CRC-8 | S1 §4.6 | IV | Every segment with crc_present verifies on all independent vectors; S1 bit-serial algorithm confirmed |
-| 10 | Restart header (incl. CRC) | S1 §4.7 (partial) + R1/R2 | NI | Fields after `max_matrix_chan` only partly in S1 |
+| 10 | Restart header (incl. CRC) | S1 §4.7 + R2 (DRC sub-fields) | IV | 449 independent restart headers, all CRCs verify, including 0x31EC |
 | 11 | EXTRA_DATA framing + parity | S1 §4.8 | IV (limited) | Length nibble and parity verify on the 3 EXTRA_DATA instances in `atmos.thd`; payload not parsed |
 | 12 | .mlp/.thd file format, SMPTE timestamp header | S1 §5 | IV (plain) / IU (SMPTE) | No independent SMPTE-header vector |
-| 13 | Timing: input/output timing, FIFO model, peak-rate check | S1 §2.7 | PI | input_timing extracted; FIFO model and output_timing are Day 3 |
-| 14 | Block header / decoding parameters | AD (R1/R2 only) | NI | Not in any public Dolby doc |
-| 15 | Huffman residual decoding, LSB bypass | AD (R1/R2 only) | NI | |
-| 16 | FIR/IIR prediction filters | AD (R1/R2 only) | NI | |
-| 17 | Lossless matrices, noise generation | AD (R1/R2 only) | NI | |
+| 13 | Timing: input/output timing, FIFO model, peak-rate check | S1 §2.7 | IV (consistency) | Delays positive; FIFO ≤ 120 000 B; measured peak rate ≤ declared peak on all vectors; splice points detected |
+| 14 | Block header / decoding parameters | AD (R1/R2 only) | IV (syntax) | Exact-length parse of every independent segment incl. 0x31EC; not normative |
+| 15 | Huffman residual decoding, LSB bypass | AD (R1/R2 only) | IV (syntax) | As row 14; codebooks match the R2 tree |
+| 16 | FIR/IIR prediction filters | AD (R1/R2 only) | PI | Parameters parsed and verified by exact-length parse; arithmetic is Day 4 |
+| 17 | Lossless matrices, noise generation | AD (R1/R2 only) | PI | Parameters parsed incl. 0x31EC interpolation; arithmetic is Day 4 |
 | 18 | Output shift, channel assignment | AD (R1/R2 only) | NI | |
 | 19 | Lossless check | AD (R1/R2 only) | NI | |
-| 20 | 2-ch presentation decode | — | NI | |
-| 21 | 6-ch presentation decode | — | NI | |
-| 22 | 8-ch presentation decode | — | NI | |
-| 23 | 16-ch presentation decode (substream 3) | S1 + R2 | NI | |
-| 24 | Multi-substream combined presentations | S1 Tables 14–16 | NI | No independent vector yet |
+| 20 | 2-ch presentation decode | — | PI | Identified (S1 Tables 4/5); decode Day 4 |
+| 21 | 6-ch presentation decode | — | PI | Identified; channel count matches ffprobe; decode Day 4 |
+| 22 | 8-ch presentation decode | — | PI | Identified; channel count matches ffprobe; decode Day 4 |
+| 23 | 16-ch presentation decode (substream 3) | S1 + R2 | PI | Identified and fully parsed; decode Day 4 |
+| 24 | Multi-substream combined presentations | S1 Tables 14–16 | PI | `atmos.thd` combines substreams 0–3 into one channel space; identified and parsed; decode Day 4 |
 | 25 | 44.1/48/88.2/96/176.4/192 kHz | S1 Table 3 | NI | Only 48 kHz and 44.1 kHz (FBB) vectors available |
 | 26 | 16/20/24-bit | — | NI | |
 | 27 | Streaming decoder API | — | NI | |
@@ -62,7 +62,7 @@ Last updated: Day 2 (2026-12-05). Toolchain: C++20/C17, MinGW-w64 GCC 16.2, CMak
 | 41 | Atmos encoder: spatial coding (>16 objects) | AD / AL | NI | Proprietary Dolby algorithm |
 | 42 | Atmos encoder: backward-compatible presentations | S8 | NI | Via BS.2127 renderer (not Dolby-identical) |
 | 43 | Renderer (BS.2127-based), layouts 5.1 … 9.1.6 | S8 | NI | |
-| 44 | CLI | — | PI | `thd-cli scan` only |
+| 44 | CLI | — | PI | `info`, `verify`, `inspect [--detailed]`, `scan` |
 | 45 | C API | — | NI | |
 | 46 | Fuzzing | — | NI | |
 | 47 | Dolby conformance suite | S4 | AL | Licensed |

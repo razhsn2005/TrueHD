@@ -174,3 +174,9 @@ ctest --test-dir build --output-on-failure
 ```
 
 Do not reuse a build directory configured with another compiler; CMake caches the compiler choice. The top-level `CMakeLists.txt` refuses to configure with any compiler other than GNU.
+
+## 8. Findings since Day 1
+
+- **Day 3 — 16-channel syntax.** The 0x31EC substream uses a matrix syntax that S1 does not describe and FFmpeg does not implement (masked coefficients with per-matrix scale, multi-bit LSB bypass, per-access-unit coefficient interpolation). It was taken from R2's source. R2's comments show it was derived from **disassembly of a commercial decoder**. Bitstream facts used for interoperability are generally treated as non-copyrightable, and reverse engineering for interoperability is permitted in many jurisdictions, but this is a legal question for the user. No R2 code is copied; see `NOTICE`.
+- **Day 3 — shared channel space.** Substreams of a presentation build on each other (`atmos.thd`: substream 1 codes channels 2–5 and matrixes them with channels 0–1 of substream 0, and so on up to 12 channels in substream 3). This is why decoding presentation *P* means decoding substreams 0..top(*P*).
+- **Day 3 — 0x31EB noise table.** Matrices in 0x31EB/0x31EC substreams can add noise from a 256-entry table that no Dolby document publishes. The table appears in R1 and R2. Day 4 will use it with attribution and confirm it through lossless_check.
