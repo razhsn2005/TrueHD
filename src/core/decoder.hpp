@@ -101,6 +101,10 @@ struct DecoderReport {
     uint64_t concealed_units = 0, gap_fills = 0, gap_samples = 0, discontinuities = 0;
     uint64_t lossless_compared = 0, lossless_failed = 0;
     uint64_t lossless_unverifiable = 0;  // intervals not comparable (after damage); excludes stream start
+    // Final open interval (after the last restart header) of the substreams
+    // that top a presentation: no lossless_check can cover it. Maximum over
+    // those substreams.
+    uint64_t tail_unverified_units = 0, tail_unverified_samples = 0;
     unsigned substreams = 0, substreams_lossless_unverified = 0;
     unsigned measured_peak_bits = 0;     // selected presentation: bits needed by the peak incl. sign
     unsigned measured_unused_lsbs = 0;   // selected presentation: low bits always zero
@@ -157,6 +161,7 @@ private:
     std::array<bool, kMaxSubstreams> ok_{};
     std::array<bool, kMaxSubstreams> checked_{}; // substream tops a presentation
     std::array<unsigned, kMaxSubstreams> zero_samples_{};
+    std::array<uint64_t, kMaxSubstreams> open_units_{}, open_samples_{};
     unsigned cur_ss_ = 0;
     unsigned spau_ = 0;
     unsigned sample_rate_ = 0;

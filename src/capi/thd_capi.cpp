@@ -1,6 +1,8 @@
 // thd_capi.cpp - C ABI over thd::Decoder. No exception may leave this file.
 #include "thd/thd.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <new>
 #include <string>
@@ -30,7 +32,7 @@ thd_status map_status(thd::Status s) noexcept {
 // Minimum struct sizes of ABI version 1 (the first one).
 constexpr std::size_t kMinOptions = sizeof(thd_decoder_options);
 constexpr std::size_t kMinFrame = sizeof(thd_frame);
-constexpr std::size_t kMinReport = sizeof(thd_report);
+constexpr std::size_t kMinReport = offsetof(thd_report, tail_unverified_units); // 0.5.0 layout
 
 } // namespace
 
@@ -41,7 +43,7 @@ uint32_t thd_version(void) {
 }
 
 const char* thd_version_string(void) {
-    return "thd 0.5.0 (independent Dolby TrueHD decoder; not affiliated with Dolby Laboratories)";
+    return "thd 0.5.1 (independent Dolby TrueHD decoder; not affiliated with Dolby Laboratories)";
 }
 
 const char* thd_status_string(thd_status s) {
@@ -189,7 +191,7 @@ thd_status thd_decoder_get_report(const thd_decoder* d, thd_report* r) {
     try {
         const thd::DecoderReport x = d->dec.report();
         const uint32_t size = r->struct_size;
-        std::memset(r, 0, sizeof *r);
+        std::memset(r, 0, std::min<std::size_t>(size, sizeof *r));
         r->struct_size = size;
         r->access_units = x.units;
         r->bytes_in = x.bytes_in;
@@ -219,6 +221,10 @@ thd_status thd_decoder_get_report(const thd_decoder* d, thd_report* r) {
         }
         r->no_stream = x.no_stream ? 1 : 0;
         r->presentation_missing = x.presentation_missing ? 1 : 0;
+        if (size >= offsetof(thd_report, tail_unverified_samples) + sizeof(uint64_t)) {
+            r->tail_unverified_units = x.tail_unverified_units;
+            r->tail_unverified_samples = x.tail_unverified_samples;
+        }
         return THD_OK;
     } catch (...) {
         return THD_ERROR_INTERNAL;

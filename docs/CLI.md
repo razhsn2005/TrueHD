@@ -102,3 +102,7 @@ One output file is one continuous PCM timeline:
 | 13 | With `--require-verified`: some substream had no comparable lossless_check |
 
 The final stderr line is `result: <outcome>, <lossless status> (exit N)`.
+The lossless status always names the final interval that no lossless_check
+can cover, for example `lossless verified except the final 6 sample(s)`.
+`--require-verified` does not fail on that tail (no decoder can verify it);
+to prove a whole file bit-exact, compare against the source PCM.

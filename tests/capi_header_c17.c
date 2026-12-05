@@ -1,5 +1,7 @@
 /* Compiles the public header as strict C17 and exercises the API without
  * any input file (always runs). */
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -46,6 +48,23 @@ int main(void) {
     thd_report_init(&r);
     EXPECT(thd_decoder_get_report(d, &r) == THD_OK);
     EXPECT(r.no_stream == 1 && r.access_units == 0 && r.leading_bytes_skipped == 7);
+    /* A caller built against 0.5.0 (report without the tail fields) is still
+     * accepted, and nothing beyond its struct_size is written. */
+    {
+        union {
+            thd_report rep;
+            unsigned char raw[sizeof(thd_report)];
+        } buf;
+        unsigned char* raw = buf.raw;
+        memset(raw, 0xEE, sizeof buf.raw);
+        thd_report* old = &buf.rep;
+        old->struct_size = (uint32_t)offsetof(thd_report, tail_unverified_units);
+        EXPECT(thd_decoder_get_report(d, old) == THD_OK);
+        EXPECT(old->no_stream == 1);
+        EXPECT(raw[offsetof(thd_report, tail_unverified_units)] == 0xEE);
+        old->struct_size = 8;
+        EXPECT(thd_decoder_get_report(d, old) == THD_ERROR_STRUCT_SIZE);
+    }
     thd_decoder_destroy(d);
     thd_decoder_destroy(NULL);
     printf("C17 API checks passed\n");

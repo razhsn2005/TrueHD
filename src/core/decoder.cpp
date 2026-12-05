@@ -99,6 +99,9 @@ void Decoder::on_substream(unsigned index, mlp::SubstreamState&, mlp::SampleBuff
     zero_samples_[index] = info.zero_samples_indicated ? info.zero_samples : 0;
 
     if (info.has_restart) {
+        // A restart header closes the open lossless interval (compared or not).
+        open_units_[index] = 0;
+        open_samples_[index] = 0;
         LosslessStats& ls = stats_.lossless[index];
         if (!info.restart_prev_lossless_valid) {
             ++ls.unverifiable;
@@ -214,6 +217,10 @@ Status Decoder::next_unit(DecodedUnit& out) {
 
     // Per-substream measurement of the reconstructed signal.
     for (unsigned j = 0; j < ai.substreams && j < kMaxSubstreams; ++j) {
+        // Audio since the substream's last restart header: covered only by
+        // the lossless_check of a later restart header, if one arrives.
+        ++open_units_[j];
+        open_samples_[j] += pu.samples - std::min(zero_samples_[j], pu.samples);
         if (!ok_[j])
             continue;
         ++stats_.outputs[j];
@@ -319,6 +326,12 @@ DecoderReport Decoder::report() const {
             ++r.substreams_lossless_unverified;
         if (checked_[j] && stats_.lossless[j].unverifiable > 1)
             r.lossless_unverifiable += stats_.lossless[j].unverifiable - 1; // first restart has no interval
+        // The final interval of every substream is never followed by a
+        // restart header, so no lossless_check covers it (format property).
+        if (checked_[j]) {
+            r.tail_unverified_units = std::max(r.tail_unverified_units, open_units_[j]);
+            r.tail_unverified_samples = std::max(r.tail_unverified_samples, open_samples_[j]);
+        }
     }
     if (selected_ >= 0) {
         const unsigned top = pres_[static_cast<std::size_t>(selected_)].top_substream;

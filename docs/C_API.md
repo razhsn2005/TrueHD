@@ -88,7 +88,11 @@ concealment (`concealed_units`, `gap_fills`, `gap_samples`), timeline jumps
 presentation's decoded signal (TrueHD does not signal the source bit depth).
 
 A clean outcome does **not** imply that lossless checks were compared:
-check `substreams_lossless_unverified`.
+check `substreams_lossless_unverified`. `tail_unverified_units` /
+`tail_unverified_samples` (added in 0.5.1) give the final interval after the
+last restart header, which no lossless_check can cover. Callers built against
+0.5.0 pass the smaller struct size and are still served; nothing beyond their
+`struct_size` is written.
 
 ## Versioning
 

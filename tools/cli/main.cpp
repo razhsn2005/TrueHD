@@ -287,8 +287,13 @@ int cmd_info(const char* path) {
         std::printf("  substream %u: %u ch, peak needs %u bits, %u unused LSBs, lossless_check %llu/%llu%s\n", i,
                     dec.substream_output(i).channels, bits_needed(ds.magnitude_or[i]), unused_lsbs(ds.bits_or[i]),
                     ull(ls.passed), ull(ls.compared),
-                    ls.compared ? (ls.failed ? "  FAILED" : "  verified") : "  (no complete restart interval: unverified)");
+                    ls.compared ? (ls.failed ? "  FAILED" : "  intervals verified")
+                                : "  (no complete restart interval: unverified)");
     }
+    const DecoderReport rep = dec.report();
+    if (rep.tail_unverified_units)
+        std::printf("  final interval NOT covered by any lossless_check: %llu access unit(s), %llu sample(s)\n",
+                    ull(rep.tail_unverified_units), ull(rep.tail_unverified_samples));
     print_integrity(s, p.framing_stats());
     return 0;
 }
@@ -391,6 +396,10 @@ int cmd_verify(const char* path) {
     else if (rep.substreams_lossless_unverified)
         std::printf("VERIFY PASSED (structure); lossless_check UNVERIFIED for %u substream(s)\n",
                     rep.substreams_lossless_unverified);
+    else if (rep.tail_unverified_units)
+        std::printf("VERIFY PASSED (structure and lossless_check), except the final %llu sample(s) "
+                    "(%llu access unit(s) after the last restart header), which no lossless_check covers\n",
+                    ull(rep.tail_unverified_samples), ull(rep.tail_unverified_units));
     else
         std::printf("VERIFY PASSED (structure and lossless_check)\n");
     return failures ? 1 : 0;
@@ -774,7 +783,14 @@ int cmd_decode(const char* in, const char* outp, int argc, char** argv) {
     if (r.substreams_lossless_unverified)
         std::fprintf(stderr, "; %u substream(s) had no complete restart interval: their output is UNVERIFIED",
                      r.substreams_lossless_unverified);
+    if (r.lossless_unverifiable)
+        std::fprintf(stderr, "; %llu interval(s) unverifiable after damage", ull(r.lossless_unverifiable));
     std::fprintf(stderr, "\n");
+    if (r.tail_unverified_units)
+        std::fprintf(stderr,
+                     "  final interval NOT verified: %llu access unit(s), %llu sample(s) after the last restart "
+                     "header (no later lossless_check exists for it)\n",
+                     ull(r.tail_unverified_units), ull(r.tail_unverified_samples));
     if (fatal) {
         std::fprintf(stderr, "ERROR: %s (exit %d)\n", fatal_msg.c_str(), fatal);
         return fatal;
@@ -784,13 +800,16 @@ int cmd_decode(const char* in, const char* outp, int argc, char** argv) {
                : o == DecodeOutcome::Concealed     ? kExitConcealed
                : o == DecodeOutcome::Warnings      ? kExitWarnings
                                                    : kExitClean;
-    const char* verification = r.lossless_failed                       ? "lossless_check mismatch"
-                               : r.substreams_lossless_unverified == 0 ? "lossless verified"
+    std::string verification = r.lossless_failed                       ? "lossless_check mismatch"
                                : r.lossless_compared == 0              ? "lossless UNVERIFIED"
-                                                                       : "lossless PARTLY UNVERIFIED";
+                               : r.substreams_lossless_unverified != 0 ? "lossless PARTLY UNVERIFIED"
+                               : r.lossless_unverifiable != 0          ? "lossless verified except intervals lost to damage"
+                                                                       : "lossless verified";
+    if (!r.lossless_failed && r.lossless_compared && r.tail_unverified_units)
+        verification += " except the final " + std::to_string(r.tail_unverified_samples) + " sample(s)";
     if (require_verified && r.substreams_lossless_unverified && code < kExitLosslessFail)
         code = kExitUnverified;
-    std::fprintf(stderr, "result: %s, %s (exit %d)\n", to_string(o), verification, code);
+    std::fprintf(stderr, "result: %s, %s (exit %d)\n", to_string(o), verification.c_str(), code);
     return code;
 }
 

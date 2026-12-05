@@ -80,3 +80,21 @@ measured: peak needs 22 bits, 8 unused LSBs; outcome: clean
 
 ## Next day priorities (Day 6)
 Atmos-specific parsing: EXTRA_DATA Evolution framing, OAMD (ETSI TS 103 420), object model and metadata timeline aligned to the 16-ch audio; continued search for independent Atmos material to verify the 16-ch path.
+
+## Addendum — final-interval reporting (0.5.1)
+
+Investigation of a user-reported 2-sample mismatch (`California Dreamin'.thd`,
+produced by an external encoder) found an encoder bug: in the final access
+unit the encoder set `quant_step[0] = 2` for a channel written by an
+L−R → L matrix, and the decoder-side destination mask removed one 16-bit LSB
+from two samples. FFmpeg decodes the stream identically to this decoder.
+
+It also exposed an over-claim here: `lossless verified` was printed although
+the final interval (after the last restart header) is never covered by any
+lossless_check. Fixed: `DecoderReport` / `thd_report` gain
+`tail_unverified_units` / `tail_unverified_samples`; `decode`, `verify` and
+`info` name the unverified tail (for that stream: 1 access unit, 6 samples,
+which contain both wrong samples). New test
+`decoder.final_interval_is_reported_unverified` checks the tail size against an
+independent count on all 7 vectors; the C17 test checks that a 0.5.0-sized
+report struct is still accepted and not overrun. Release and UBSan: 13/13.

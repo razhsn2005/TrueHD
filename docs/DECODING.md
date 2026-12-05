@@ -52,6 +52,14 @@ Intervals cut by stream start, framing loss or a failed segment are
 `lossless_compared`, `lossless_failed`, `lossless_unverifiable` and
 `substreams_lossless_unverified`.
 
+**The final interval is never verified.** The audio after a substream's last
+restart header has no later restart header, so no lossless_check covers it.
+This is a property of the format, not of the decoder; it can be up to 128
+access units (about 2.7 s at 48 kHz). `DecoderReport::tail_unverified_units`
+and `tail_unverified_samples` give its size, and the CLI never reports
+"lossless verified" without naming it. Bit-exactness of the tail can only be
+established by comparison with the source PCM or an independent decoder.
+
 ## Timeline
 
 Definitions (S1 §2.7): every access unit carries `input_timing`; restart

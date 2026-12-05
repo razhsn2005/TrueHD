@@ -132,3 +132,34 @@ TEST_CASE("decoder", "corruption_conceals_and_recovers") {
         CHECK(d.pcm.size() + 6u * 40u * 3u * 200u >= clean.pcm.size());
     }
 }
+
+TEST_CASE("decoder", "final_interval_is_reported_unverified") {
+    // The audio after the last restart header is never covered by a
+    // lossless_check. The report must say so, sized exactly: units after the
+    // last major sync, counted here independently from the framing layer.
+    int found = 0;
+    thdtest::for_each_vector([&](const thdtest::VectorInfo& v) {
+        std::vector<unsigned char> data;
+        if (!thdtest::read_file(thdtest::vector_path(v.file), data))
+            return;
+        ++found;
+        AccessUnitSplitter sp;
+        sp.push(data);
+        sp.finish();
+        AccessUnit u;
+        uint64_t since_major = 0;
+        while (sp.next(u) == Status::Ok)
+            since_major = u.info.is_major_sync ? 1 : since_major + 1;
+        Decoder d;
+        d.push(data);
+        d.finish();
+        DecodedFrame f;
+        while (d.next(f) == Status::Ok) {}
+        const DecoderReport r = d.report();
+        CHECK_EQ(r.tail_unverified_units, since_major);
+        CHECK_EQ(r.tail_unverified_samples, since_major * 40u); // 48 kHz vectors, no terminator
+        CHECK(r.tail_unverified_units > 0);
+    });
+    if (!found)
+        SKIP("no vectors present");
+}

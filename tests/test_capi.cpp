@@ -58,6 +58,8 @@ TEST_CASE("capi", "decode_matches_cxx_decoder") {
         CHECK_EQ(r.outcome, THD_OUTCOME_CLEAN);
         CHECK_EQ(r.substreams, 4u);
         CHECK(r.substreams_lossless_unverified > 0); // single restart interval: honestly unverified
+        CHECK_EQ(r.tail_unverified_units, 128u);
+        CHECK_EQ(r.tail_unverified_samples, 5120u);
         thd_decoder_destroy(d);
 
         thd::DecoderOptions o;

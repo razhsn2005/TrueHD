@@ -49,7 +49,7 @@ extern "C" {
 
 #define THD_VERSION_MAJOR 0
 #define THD_VERSION_MINOR 5
-#define THD_VERSION_PATCH 0
+#define THD_VERSION_PATCH 1
 
 typedef struct thd_decoder thd_decoder;
 
@@ -141,6 +141,10 @@ typedef struct thd_report {
     int32_t outcome;                 /* thd_outcome */
     int32_t no_stream;               /* nonzero: no Dolby TrueHD (FBA) stream found */
     int32_t presentation_missing;    /* nonzero: requested presentation not signalled */
+    /* Added in 0.5.1. The final interval after the last restart header is
+     * never covered by a lossless_check (format property): */
+    uint64_t tail_unverified_units;
+    uint64_t tail_unverified_samples;
 } thd_report;
 
 THD_API uint32_t thd_version(void);            /* (major << 16) | (minor << 8) | patch */
