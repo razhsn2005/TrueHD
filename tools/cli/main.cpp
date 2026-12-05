@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "decoder.hpp"
 #include "parser.hpp"
 #include "presentation.hpp"
 
@@ -23,7 +24,9 @@ int usage() {
                  "  thd-cli info    <file|->\n"
                  "  thd-cli verify  <file|->\n"
                  "  thd-cli inspect <file|-> [--detailed]\n"
-                 "  thd-cli scan    <file|->\n");
+                 "  thd-cli scan    <file|->\n"
+                 "  thd-cli decode  <file|-> <out.raw|-> [--presentation best8|best|2|6|8|16] [--format s24le|s32le]\n"
+                 "                  raw interleaved PCM in decoder channel order (WAV output: Day 5)\n");
     return 2;
 }
 
@@ -125,6 +128,43 @@ void print_integrity(const ParseStats& s, const SplitterStats& fs) {
                         mlp::to_string(static_cast<mlp::Issue>(i)), ull(s.issue_counts[i]));
 }
 
+template <class Fn>
+bool run_decoder(const char* path, Decoder& d, Fn&& fn) {
+    std::FILE* f = open_input(path);
+    if (!f)
+        return false;
+    std::vector<unsigned char> buf(1 << 16);
+    DecodedFrame fr;
+    std::size_t n;
+    while ((n = std::fread(buf.data(), 1, buf.size(), f)) > 0) {
+        d.push(std::span(buf.data(), n));
+        while (d.next(fr) == Status::Ok)
+            fn(fr);
+    }
+    d.finish();
+    while (d.next(fr) == Status::Ok)
+        fn(fr);
+    if (f != stdin)
+        std::fclose(f);
+    return true;
+}
+
+unsigned bits_needed(uint32_t magnitude_or) {
+    unsigned b = 0;
+    while (b < 32 && (magnitude_or >> b))
+        ++b;
+    return b + 1; // sign bit
+}
+
+unsigned unused_lsbs(uint32_t bits_or) {
+    if (!bits_or)
+        return 0;
+    unsigned z = 0;
+    while (!((bits_or >> z) & 1))
+        ++z;
+    return z;
+}
+
 int cmd_info(const char* path) {
     StreamParser p;
     Summary sum;
@@ -215,6 +255,17 @@ int cmd_info(const char* path) {
                     t.max_rate_bits_per_sample, t.max_rate_bits_per_sample * fs / 1000.0,
                     m->peak_data_rate / 16.0 * fs / 1000.0);
     }
+    Decoder dec;
+    run_decoder(path, dec, [](const DecodedFrame&) {});
+    const auto& ds = dec.stats();
+    std::printf("Reconstruction:\n");
+    for (unsigned i = 0; i < m->substreams; ++i) {
+        const auto& ls = ds.lossless[i];
+        std::printf("  substream %u: %u ch, peak needs %u bits, %u unused LSBs, lossless_check %llu/%llu%s\n", i,
+                    dec.substream_output(i).channels, bits_needed(ds.magnitude_or[i]), unused_lsbs(ds.bits_or[i]),
+                    ull(ls.passed), ull(ls.compared),
+                    ls.compared ? (ls.failed ? "  FAILED" : "  verified") : "  (no complete restart interval: unverified)");
+    }
     print_integrity(s, p.framing_stats());
     return 0;
 }
@@ -288,7 +339,26 @@ int cmd_verify(const char* path) {
         const std::string what = std::string(to_string(pr.kind)) + " presentation metadata consistent";
         check(ok, what.c_str(), d);
     }
-    std::printf("[INFO] audio reconstruction and lossless_check: not performed by verify yet (Day 4)\n");
+    // Audio reconstruction: every substream, every access unit; the
+    // lossless_check in each restart header covers the preceding interval.
+    Decoder dec;
+    if (!run_decoder(path, dec, [](const DecodedFrame&) {}))
+        return 1;
+    const auto& ds = dec.stats();
+    for (unsigned i = 0; i < m->substreams; ++i) {
+        const auto& ls = ds.lossless[i];
+        const std::string what = "lossless_check substream " + std::to_string(i);
+        std::string d = std::to_string(ls.passed) + "/" + std::to_string(ls.compared) + " intervals match";
+        if (ls.not_applicable)
+            d += ", " + std::to_string(ls.not_applicable) + " n/a (substream tops no presentation)";
+        if (ls.compared == 0) {
+            std::printf("[WARN] %s: no complete restart interval in this stream; reconstruction NOT verified\n",
+                        what.c_str());
+        } else {
+            check(ls.failed == 0, what.c_str(), d);
+        }
+    }
+    check(ds.concealed_frames == 0, "no concealed access units", std::to_string(ds.concealed_frames));
     if (m->substream_info & 0x80)
         std::printf("[INFO] Atmos object audio/metadata: not decoded (Day 6); only the 16-ch presentation's "
                     "structure was verified\n");
@@ -372,6 +442,61 @@ int cmd_inspect(const char* path, bool detailed) {
     return 0;
 }
 
+int cmd_decode(const char* in, const char* outp, int argc, char** argv) {
+    DecoderOptions opt;
+    bool s32 = false;
+    for (int i = 0; i + 1 < argc; ++i) {
+        const std::string a = argv[i], v = argv[i + 1];
+        if (a == "--presentation") {
+            if (v == "best") opt.presentation = PresentationChoice::Best;
+            else if (v == "best8") opt.presentation = PresentationChoice::Best8;
+            else if (v == "2") opt.presentation = PresentationChoice::Ch2;
+            else if (v == "6") opt.presentation = PresentationChoice::Ch6;
+            else if (v == "8") opt.presentation = PresentationChoice::Ch8;
+            else if (v == "16") opt.presentation = PresentationChoice::Ch16;
+            else return usage();
+        } else if (a == "--format") {
+            if (v == "s32le") s32 = true;
+            else if (v != "s24le") return usage();
+        }
+    }
+    std::FILE* out = std::strcmp(outp, "-") == 0 ? stdout : std::fopen(outp, "wb");
+    if (!out) {
+        std::perror(outp);
+        return 1;
+    }
+    Decoder dec(opt);
+    unsigned channels = 0;
+    std::string layout;
+    bool changed = false;
+    std::vector<unsigned char> bytes;
+    const bool ok = run_decoder(in, dec, [&](const DecodedFrame& fr) {
+        if (channels && fr.channels != channels)
+            changed = true;
+        if (!channels) {
+            channels = fr.channels;
+            for (auto& l : fr.labels)
+                layout += (layout.empty() ? "" : " ") + to_string(l);
+        }
+        bytes.clear();
+        for (int32_t v : fr.pcm) {
+            const uint32_t u = s32 ? static_cast<uint32_t>(v) << 8 : static_cast<uint32_t>(v);
+            for (int k = 0; k < (s32 ? 4 : 3); ++k)
+                bytes.push_back(static_cast<unsigned char>(u >> (8 * k)));
+        }
+        std::fwrite(bytes.data(), 1, bytes.size(), out);
+    });
+    if (out != stdout)
+        std::fclose(out);
+    if (!ok)
+        return 1;
+    const auto& ds = dec.stats();
+    std::fprintf(stderr, "decoded %llu frames, %llu samples, %u channels [%s]%s, concealed %llu\n", ull(ds.frames),
+                 ull(ds.samples), channels, layout.c_str(), changed ? " (CHANNEL COUNT CHANGED)" : "",
+                 ull(ds.concealed_frames));
+    return ds.concealed_frames ? 1 : 0;
+}
+
 int cmd_scan(const char* path) {
     std::FILE* f = open_input(path);
     if (!f)
@@ -419,5 +544,6 @@ int main(int argc, char** argv) {
     if (cmd == "verify") return cmd_verify(argv[2]);
     if (cmd == "inspect") return cmd_inspect(argv[2], argc > 3 && std::strcmp(argv[3], "--detailed") == 0);
     if (cmd == "scan") return cmd_scan(argv[2]);
+    if (cmd == "decode" && argc >= 4) return cmd_decode(argv[2], argv[3], argc - 4, argv + 4);
     return usage();
 }

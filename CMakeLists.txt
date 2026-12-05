@@ -64,7 +64,9 @@ add_library(thd_core STATIC
   src/core/stream.cpp
   src/core/mlp_syntax.cpp
   src/core/presentation.cpp
-  src/core/parser.cpp)
+  src/core/parser.cpp
+  src/core/mlp_dsp.cpp
+  src/core/decoder.cpp)
 target_include_directories(thd_core PUBLIC src/core)
 target_link_libraries(thd_core PUBLIC thd_crc PRIVATE thd_warnings)
 

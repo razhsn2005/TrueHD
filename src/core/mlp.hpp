@@ -233,7 +233,8 @@ struct SegmentContext {
 // filters with the parameters in force for that block.
 struct BlockHook {
     virtual ~BlockHook() = default;
-    virtual void on_block(SubstreamState& st, SampleBuffer& buf, unsigned blockpos, unsigned blocksize) = 0;
+    virtual void on_block(SubstreamState& st, SampleBuffer& buf, const BypassBuffer& bypass, unsigned blockpos,
+                          unsigned blocksize) = 0;
 };
 
 // Parse one substream_segment() (bytes exclude substream_parity/CRC).

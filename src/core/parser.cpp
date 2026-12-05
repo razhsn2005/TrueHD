@@ -59,6 +59,8 @@ Status StreamParser::next(ParsedAccessUnit& out) {
     ++units_since_major_;
 
     // Substream segments.
+    if (observer_)
+        observer_->on_access_unit(ai, out.samples);
     unsigned min_samples = out.samples;
     for (unsigned i = 0; i < ai.substreams; ++i) {
         mlp::SegmentContext ctx;

@@ -533,7 +533,7 @@ struct Parser {
             bi.data_bits = br.pos() - data_start;
             bi.blocksize = st.blocksize;
             if (hook)
-                hook->on_block(st, buf, blockpos, st.blocksize);
+                hook->on_block(st, buf, bypass, blockpos, st.blocksize);
             blockpos += st.blocksize;
             if (st.rh.error_protect) {
                 if (br.pos() != expected_end) {

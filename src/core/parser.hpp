@@ -17,7 +17,9 @@ namespace thd {
 // matrices. All callbacks are optional.
 class ParseObserver : public mlp::BlockHook {
 public:
-    void on_block(mlp::SubstreamState&, mlp::SampleBuffer&, unsigned, unsigned) override {}
+    void on_block(mlp::SubstreamState&, mlp::SampleBuffer&, const mlp::BypassBuffer&, unsigned, unsigned) override {}
+    // Called before the segments of an access unit are parsed.
+    virtual void on_access_unit(const AccessUnitInfo& /*info*/, unsigned /*samples_per_au*/) {}
     // Called after substream `index` of the current access unit was parsed
     // (successfully or not; check info.parsed).
     virtual void on_substream(unsigned /*index*/, mlp::SubstreamState&, mlp::SampleBuffer&, mlp::BypassBuffer&,

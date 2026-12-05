@@ -13,9 +13,9 @@ Status keys:
 
 Source keys refer to `docs/FEASIBILITY.md` §2.
 
-Last updated: Day 3 (2026-12-05). Toolchain: C++20/C17, MinGW-w64 GCC 16.2, CMake.
+Last updated: Day 4 (2026-12-05). Toolchain: C++20/C17, MinGW-w64 GCC 16.2, CMake.
 
-"Independent vectors" = the four FBA streams from the FFmpeg FATE suite (`atmos.thd`, `truehd_5.1.raw`, `ticket-1726-monocut.thd`, `spdifenc-branch-padding.thd`), produced by commercial encoders.
+"Independent vectors" = the four FBA streams from the FFmpeg FATE suite (`atmos.thd`, `truehd_5.1.raw`, `ticket-1726-monocut.thd`, `spdifenc-branch-padding.thd`) plus three Blu-ray streams from the FFmpeg sample archive (`ff7`, `eva`, `vc1`), all produced by commercial encoders.
 
 | # | Feature | Spec source | Status | Evidence / blocker |
 |---|---|---|---|---|
@@ -34,19 +34,19 @@ Last updated: Day 3 (2026-12-05). Toolchain: C++20/C17, MinGW-w64 GCC 16.2, CMak
 | 13 | Timing: input/output timing, FIFO model, peak-rate check | S1 §2.7 | IV (consistency) | Delays positive; FIFO ≤ 120 000 B; measured peak rate ≤ declared peak on all vectors; splice points detected |
 | 14 | Block header / decoding parameters | AD (R1/R2 only) | IV (syntax) | Exact-length parse of every independent segment incl. 0x31EC; not normative |
 | 15 | Huffman residual decoding, LSB bypass | AD (R1/R2 only) | IV (syntax) | As row 14; codebooks match the R2 tree |
-| 16 | FIR/IIR prediction filters | AD (R1/R2 only) | PI | Parameters parsed and verified by exact-length parse; arithmetic is Day 4 |
-| 17 | Lossless matrices, noise generation | AD (R1/R2 only) | PI | Parameters parsed incl. 0x31EC interpolation; arithmetic is Day 4 |
-| 18 | Output shift, channel assignment | AD (R1/R2 only) | NI | |
-| 19 | Lossless check | AD (R1/R2 only) | NI | |
-| 20 | 2-ch presentation decode | — | PI | Identified (S1 Tables 4/5); decode Day 4 |
-| 21 | 6-ch presentation decode | — | PI | Identified; channel count matches ffprobe; decode Day 4 |
-| 22 | 8-ch presentation decode | — | PI | Identified; channel count matches ffprobe; decode Day 4 |
-| 23 | 16-ch presentation decode (substream 3) | S1 + R2 | PI | Identified and fully parsed; decode Day 4 |
-| 24 | Multi-substream combined presentations | S1 Tables 14–16 | PI | `atmos.thd` combines substreams 0–3 into one channel space; identified and parsed; decode Day 4 |
+| 16 | FIR/IIR prediction filters | AD (R1/R2 only) | IV | 3 623 lossless_check intervals; bit-exact vs FFmpeg on 21 decodes |
+| 17 | Lossless matrices, noise generation | AD (R1/R2 only) | IV (0x31EA/0x31EB) / IU (0x31EC) | 0x31EA noise channels and 0x31EB dither table verified by lossless_check (matrix noise shifts 6–9 in use); 0x31EC matrices/interpolation have no independent check yet |
+| 18 | Output shift, channel assignment | AD (R1/R2 only) | IV | Lossless_check + FFmpeg; channel identity confirmed by matching FFmpeg's side/back channel placement |
+| 19 | Lossless check | AD (R1/R2 only) | IV | 3 623/3 623 intervals match on independent streams |
+| 20 | 2-ch presentation decode | — | IV | Bit-exact vs FFmpeg on 7 streams; lossless_check of substream 0 |
+| 21 | 6-ch presentation decode | — | IV | Bit-exact vs FFmpeg (5.1 and mono-in-6ch); lossless_check |
+| 22 | 8-ch presentation decode | — | IV | Bit-exact vs FFmpeg for 7.1 (`atmos.thd`) and 6.1 (`eva`); lossless_check of `eva` substream 2 |
+| 23 | 16-ch presentation decode (substream 3) | S1 + R2 | IU / AR | Decodes; plausible levels; LFE equals 7.1 LFE. **Unverified**: only one Atmos vector, with a single restart interval (no lossless_check comparison possible) and no independent 16-ch decoder available |
+| 24 | Multi-substream combined presentations | S1 Tables 14–16 | IV (up to 8-ch) | All vectors build presentations across substreams (0+1, 0+1+2); bit-exact vs FFmpeg |
 | 25 | 44.1/48/88.2/96/176.4/192 kHz | S1 Table 3 | NI | Only 48 kHz and 44.1 kHz (FBB) vectors available |
-| 26 | 16/20/24-bit | — | NI | |
-| 27 | Streaming decoder API | — | NI | |
-| 28 | Error recovery / resync | S1 §2.8 | PI | Framing-level resync at next CRC-valid major sync, tested by corrupting an independent vector; decoder-level concealment pending |
+| 26 | 16/20/24-bit | — | PI | Decoder is bit-depth agnostic (≤ 24-bit output); measured effective depth reported (FF7/Eva: 16-bit material in 24-bit words). No 20-bit independent vector |
+| 27 | Streaming decoder API | — | IU | `thd::Decoder` push/next; chunked decode (1 B … 64 KiB) equals whole-file decode |
+| 28 | Error recovery / resync | S1 §2.8 | IU | Framing resync + decoder concealment (silence until next restart), tested with random corruption of independent vectors |
 | 29 | MLP FBB (DVD-Audio) syntax | S3 (L) | NI | Out of scope. FBB streams are detected and skipped, never mis-parsed (tested on `luckynight-partial.mlp`) |
 | 30 | Evolution frames (EXTRA_DATA payload) | AD (R2 only) | NI | Reverse-engineered only |
 | 31 | OAMD parsing | S6 | NI | Applicability to TrueHD per R2 |

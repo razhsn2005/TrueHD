@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <string>
 
+#include "decoder.hpp"
 #include "parser.hpp"
 #include "presentation.hpp"
 #include "stream.hpp"
@@ -105,6 +106,134 @@ TEST_CASE("ffmpeg_diff", "default_channel_count_matches_ffprobe") {
         CHECK_EQ(ours, ff);
         ++compared;
     }
+    if (!compared)
+        SKIP("no vectors present");
+}
+
+namespace {
+// FFmpeg orders decoded channels by its native channel-mask bit index; this
+// maps our S1 labels to that index (FFmpeg's TrueHD layout table).
+int ffmpeg_bit(thd::ChannelLabel l) {
+    using K = thd::ChannelKind;
+    switch (l.kind) {
+    case K::L: case K::Lt: case K::Lbin: return 0;
+    case K::R: case K::Rt: case K::Rbin: return 1;
+    case K::C: case K::Mono: return 2;
+    case K::LFE: return 3;
+    case K::Lb: return 4;
+    case K::Rb: return 5;
+    case K::Lsc: return 6;
+    case K::Rsc: return 7;
+    case K::Cb: return 8;
+    case K::Ls: return 9;
+    case K::Rs: return 10;
+    case K::Tc: return 11;
+    case K::Tfl: return 12;
+    case K::Tfc: return 13;
+    case K::Tfr: return 14;
+    case K::Lw: return 31;
+    case K::Rw: return 32;
+    case K::Lsd: return 33;
+    case K::Rsd: return 34;
+    case K::LFE2: return 35;
+    default: return 64;
+    }
+}
+
+bool read_pipe_binary(const std::string& cmd, std::vector<unsigned char>& out) {
+    FILE* p = THD_POPEN(cmd.c_str(), "rb");
+    if (!p)
+        return false;
+    out.clear();
+    unsigned char buf[65536];
+    std::size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, p)) > 0)
+        out.insert(out.end(), buf, buf + n);
+    return THD_PCLOSE(p) == 0;
+}
+
+std::string ffmpeg() {
+    const char* e = std::getenv("THD_FFMPEG");
+    return e ? e : "ffmpeg";
+}
+} // namespace
+
+TEST_CASE("ffmpeg_diff", "pcm_bit_exact_for_every_presentation") {
+    std::string ver;
+    if (!run_capture(ffmpeg() + " -hide_banner -version", ver))
+        SKIP("ffmpeg not available (set THD_FFMPEG)");
+    int compared = 0;
+    thdtest::for_each_vector([&](const thdtest::VectorInfo& v) {
+        const std::string path = thdtest::vector_path(v.file);
+        std::vector<unsigned char> data;
+        if (!thdtest::read_file(path, data))
+            return;
+        struct Case { thd::PresentationChoice pc; const char* downmix; };
+        const Case cases[] = {{thd::PresentationChoice::Best8, nullptr},
+                              {thd::PresentationChoice::Ch6, "5.1(side)"},
+                              {thd::PresentationChoice::Ch2, "stereo"}};
+        for (const auto& c : cases) {
+            thd::Decoder dec({c.pc});
+            dec.push(data);
+            dec.finish();
+            thd::DecodedFrame fr;
+            std::vector<int32_t> ours;
+            unsigned ch = 0;
+            std::vector<thd::ChannelLabel> labels;
+            while (dec.next(fr) == thd::Status::Ok) {
+                if (!ch) { ch = fr.channels; labels = fr.labels; }
+                ours.insert(ours.end(), fr.pcm.begin(), fr.pcm.end());
+            }
+            if (!ch)
+                continue; // presentation not present
+            std::string cmd = ffmpeg() + " -v error -f truehd ";
+            if (c.downmix)
+                cmd += std::string("-downmix \"") + c.downmix + "\" ";
+            cmd += "-i \"" + path + "\" -f s32le -";
+            std::vector<unsigned char> ff;
+            REQUIRE(read_pipe_binary(cmd, ff));
+            const std::size_t ff_values = ff.size() / 4;
+            if (ff_values != ours.size()) {
+                // FFmpeg chose a different presentation for this request.
+                std::printf("  %-28s %-9s skipped: ffmpeg produced %zu values, ours %zu\n", v.file,
+                            c.downmix ? c.downmix : "default", ff_values, ours.size());
+                continue;
+            }
+            // Our channel c goes to FFmpeg position = rank of its mask bit.
+            std::vector<unsigned> pos(ch);
+            for (unsigned a = 0; a < ch; ++a) {
+                unsigned rank = 0;
+                for (unsigned b = 0; b < ch; ++b)
+                    if (ffmpeg_bit(labels[b]) < ffmpeg_bit(labels[a]) ||
+                        (ffmpeg_bit(labels[b]) == ffmpeg_bit(labels[a]) && b < a))
+                        ++rank;
+                pos[a] = rank;
+            }
+            std::size_t mismatches = 0;
+            uint64_t energy = 0;
+            const std::size_t frames = ours.size() / ch;
+            for (std::size_t i = 0; i < frames; ++i)
+                for (unsigned a = 0; a < ch; ++a) {
+                    const std::size_t k = (i * ch + pos[a]) * 4;
+                    const int32_t f = static_cast<int32_t>(static_cast<uint32_t>(ff[k]) | static_cast<uint32_t>(ff[k + 1]) << 8 |
+                                                           static_cast<uint32_t>(ff[k + 2]) << 16 |
+                                                           static_cast<uint32_t>(ff[k + 3]) << 24);
+                    const int32_t o = static_cast<int32_t>(static_cast<uint32_t>(ours[i * ch + a]) << 8);
+                    mismatches += f != o;
+                    energy += static_cast<uint64_t>(ours[i * ch + a] < 0 ? -static_cast<int64_t>(ours[i * ch + a])
+                                                                          : ours[i * ch + a]);
+                }
+            std::printf("  %-28s %-9s %u ch x %zu samples: %zu mismatches (mean |x| = %.1f)\n", v.file,
+                        c.downmix ? c.downmix : "default", ch, frames, mismatches,
+                        static_cast<double>(energy) / static_cast<double>(ours.size()));
+            CHECK_EQ(mismatches, 0u);
+            // Guard against comparing silence. spdifenc-branch-padding.thd is a
+            // padding test vector consisting of digital silence and is exempt.
+            if (std::string(v.file) != "spdifenc-branch-padding.thd")
+                CHECK(energy > 0);
+            ++compared;
+        }
+    });
     if (!compared)
         SKIP("no vectors present");
 }
