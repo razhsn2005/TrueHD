@@ -13,23 +13,25 @@ Status keys:
 
 Source keys refer to `docs/FEASIBILITY.md` §2.
 
-Last updated: Day 1 (2026-12-05). Nothing is implemented yet. Toolchain: C++20/C17, MinGW-w64 GCC, CMake.
+Last updated: Day 2 (2026-12-05). Toolchain: C++20/C17, MinGW-w64 GCC 16.2, CMake.
+
+"Independent vectors" = the four FBA streams from the FFmpeg FATE suite (`atmos.thd`, `truehd_5.1.raw`, `ticket-1726-monocut.thd`, `spdifenc-branch-padding.thd`), produced by commercial encoders.
 
 | # | Feature | Spec source | Status | Evidence / blocker |
 |---|---|---|---|---|
-| 1 | Bit reader / writer | — | NI | |
-| 2 | MLP sync, check nibble, access_unit_length, input_timing | S1 §4.1 | NI | |
-| 3 | Major sync (format_sync, format_info, signature, flags, rate, substreams) | S1 §4.2 | NI | |
-| 4 | Major sync CRC-16 | S1 §4.2.10 | NI | |
-| 5 | channel_meaning (2/6/8-ch) | S1 §4.3 | NI | |
-| 6 | 16ch_channel_meaning | S1 §4.4 | NI | |
-| 7 | Substream directory, DRC extra word | S1 §4.5 | NI | |
+| 1 | Bit reader / writer | — | IV (reader) / IU (writer) | Reader parses all independent vectors; writer round-trip tested on 20 000 random fields and used to build synthetic units |
+| 2 | MLP sync, check nibble, access_unit_length, input_timing | S1 §4.1 | IV | 4 383 units across the independent vectors frame with no resync; per-file unit counts equal ffprobe packet counts |
+| 3 | Major sync (format_sync, format_info, signature, flags, rate, substreams) | S1 §4.2 | IV (syntax) / PI (semantics) | All fields parsed; sampling rate matches ffprobe; presentation semantics are Day 3 |
+| 4 | Major sync CRC-16 | S1 §4.2.10 | IV | All 225 major syncs in the independent vectors verify |
+| 5 | channel_meaning (2/6/8-ch) | S1 §4.3 | IU | Parsed; values not yet cross-checked against another implementation |
+| 6 | 16ch_channel_meaning | S1 §4.4 | IU | Parsed (synthetic test); `atmos.thd` carries it, values not yet cross-checked |
+| 7 | Substream directory, DRC extra word | S1 §4.5 | IV (directory) / IU (DRC word) | End pointers and restart_nonexistent consistent on every independent unit; no vector uses the DRC word |
 | 8 | Substream segment, terminators, zero_samples | S1 §4.6 | NI | |
-| 9 | Substream parity / CRC-8 | S1 §4.6 | NI | |
+| 9 | Substream parity / CRC-8 | S1 §4.6 | IV | Every segment with crc_present verifies on all independent vectors; S1 bit-serial algorithm confirmed |
 | 10 | Restart header (incl. CRC) | S1 §4.7 (partial) + R1/R2 | NI | Fields after `max_matrix_chan` only partly in S1 |
-| 11 | EXTRA_DATA framing + parity | S1 §4.8 | NI | |
-| 12 | .mlp/.thd file format, SMPTE timestamp header | S1 §5 | NI | |
-| 13 | Timing: input/output timing, FIFO model, peak-rate check | S1 §2.7 | NI | |
+| 11 | EXTRA_DATA framing + parity | S1 §4.8 | IV (limited) | Length nibble and parity verify on the 3 EXTRA_DATA instances in `atmos.thd`; payload not parsed |
+| 12 | .mlp/.thd file format, SMPTE timestamp header | S1 §5 | IV (plain) / IU (SMPTE) | No independent SMPTE-header vector |
+| 13 | Timing: input/output timing, FIFO model, peak-rate check | S1 §2.7 | PI | input_timing extracted; FIFO model and output_timing are Day 3 |
 | 14 | Block header / decoding parameters | AD (R1/R2 only) | NI | Not in any public Dolby doc |
 | 15 | Huffman residual decoding, LSB bypass | AD (R1/R2 only) | NI | |
 | 16 | FIR/IIR prediction filters | AD (R1/R2 only) | NI | |
@@ -44,8 +46,8 @@ Last updated: Day 1 (2026-12-05). Nothing is implemented yet. Toolchain: C++20/C
 | 25 | 44.1/48/88.2/96/176.4/192 kHz | S1 Table 3 | NI | Only 48 kHz and 44.1 kHz (FBB) vectors available |
 | 26 | 16/20/24-bit | — | NI | |
 | 27 | Streaming decoder API | — | NI | |
-| 28 | Error recovery / resync | S1 §2.8 | NI | |
-| 29 | MLP FBB (DVD-Audio) syntax | S3 (L) | NI | Out of scope; FBB parsing only if time allows |
+| 28 | Error recovery / resync | S1 §2.8 | PI | Framing-level resync at next CRC-valid major sync, tested by corrupting an independent vector; decoder-level concealment pending |
+| 29 | MLP FBB (DVD-Audio) syntax | S3 (L) | NI | Out of scope. FBB streams are detected and skipped, never mis-parsed (tested on `luckynight-partial.mlp`) |
 | 30 | Evolution frames (EXTRA_DATA payload) | AD (R2 only) | NI | Reverse-engineered only |
 | 31 | OAMD parsing | S6 | NI | Applicability to TrueHD per R2 |
 | 32 | Object model / metadata timeline | — | NI | |
@@ -60,7 +62,7 @@ Last updated: Day 1 (2026-12-05). Nothing is implemented yet. Toolchain: C++20/C
 | 41 | Atmos encoder: spatial coding (>16 objects) | AD / AL | NI | Proprietary Dolby algorithm |
 | 42 | Atmos encoder: backward-compatible presentations | S8 | NI | Via BS.2127 renderer (not Dolby-identical) |
 | 43 | Renderer (BS.2127-based), layouts 5.1 … 9.1.6 | S8 | NI | |
-| 44 | CLI | — | NI | |
+| 44 | CLI | — | PI | `thd-cli scan` only |
 | 45 | C API | — | NI | |
 | 46 | Fuzzing | — | NI | |
 | 47 | Dolby conformance suite | S4 | AL | Licensed |

@@ -1,0 +1,77 @@
+cmake_minimum_required(VERSION 3.24)
+project(thd VERSION 0.1.0 LANGUAGES C CXX
+        DESCRIPTION "Independent Dolby TrueHD (MLP) codec")
+
+# ---------------------------------------------------------------------------
+# Toolchain policy: GCC/G++ only (MinGW-w64 on Windows). See docs/FEASIBILITY.md §7.
+# ---------------------------------------------------------------------------
+if(NOT CMAKE_C_COMPILER_ID STREQUAL "GNU" OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  message(FATAL_ERROR
+    "thd must be built with GCC/G++ (MinGW-w64 on Windows). "
+    "Detected C='${CMAKE_C_COMPILER_ID}' CXX='${CMAKE_CXX_COMPILER_ID}'. "
+    "Configure a fresh build directory with -G \"MinGW Makefiles\" "
+    "-DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++.")
+endif()
+if(MSVC)
+  message(FATAL_ERROR "MSVC is not supported by project policy.")
+endif()
+if(WIN32 AND NOT MINGW)
+  message(FATAL_ERROR "On Windows, only the MinGW-w64 GCC toolchain is supported.")
+endif()
+
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
+
+option(THD_UBSAN_TRAP "Build with -fsanitize=undefined (trap mode)" OFF)
+option(THD_STATIC_RUNTIME "Link executables statically (no MinGW runtime DLLs)" ON)
+set(THD_VECTOR_DIR "${CMAKE_SOURCE_DIR}/_refs/vectors" CACHE PATH
+    "Directory with independent test vectors (see tools/scripts/fetch_vectors.sh)")
+
+add_library(thd_warnings INTERFACE)
+target_compile_options(thd_warnings INTERFACE
+  -Wall -Wextra -Wpedantic -Wshadow -Wcast-align -Wformat=2 -Wundef
+  $<$<COMPILE_LANGUAGE:CXX>:-Wnon-virtual-dtor -Wold-style-cast>
+  $<$<COMPILE_LANGUAGE:C>:-Wstrict-prototypes>)
+if(THD_UBSAN_TRAP)
+  target_compile_options(thd_warnings INTERFACE -fsanitize=undefined -fsanitize-trap=undefined)
+  target_link_options(thd_warnings INTERFACE -fsanitize=undefined -fsanitize-trap=undefined)
+endif()
+
+function(thd_executable_options tgt)
+  if(THD_STATIC_RUNTIME AND MINGW)
+    target_link_options(${tgt} PRIVATE -static)
+  endif()
+endfunction()
+
+# --- C17 low-level kernels -------------------------------------------------
+add_library(thd_crc STATIC src/core/crc.c)
+target_include_directories(thd_crc PUBLIC src/core)
+target_link_libraries(thd_crc PRIVATE thd_warnings)
+
+# --- C++20 core --------------------------------------------------------------
+add_library(thd_core STATIC
+  src/core/status.cpp
+  src/core/major_sync.cpp
+  src/core/access_unit.cpp
+  src/core/stream.cpp)
+target_include_directories(thd_core PUBLIC src/core)
+target_link_libraries(thd_core PUBLIC thd_crc PRIVATE thd_warnings)
+
+# --- CLI ---------------------------------------------------------------------
+add_executable(thd-cli tools/cli/main.cpp)
+target_link_libraries(thd-cli PRIVATE thd_core thd_warnings)
+thd_executable_options(thd-cli)
+
+# --- Tests -------------------------------------------------------------------
+include(CTest)
+if(BUILD_TESTING)
+  add_subdirectory(tests)
+endif()
