@@ -1,0 +1,6 @@
+/target/
+/_refs/
+/_out/
+*.wav
+*.w64
+!/tests/data/**/*.wav
