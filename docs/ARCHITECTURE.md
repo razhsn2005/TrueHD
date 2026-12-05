@@ -1,20 +1,32 @@
 # Architecture
 
-Cargo workspace. Crates are split along the boundaries the brief asks for, and
+CMake project, C++20 with C17 low-level kernels, built only with MinGW-w64
+GCC/G++. Libraries are split along the boundaries the brief asks for, and
 dependencies point one way only: the decoder never depends on the encoder,
 and the renderer never depends on the bitstream.
+
+| CMake target | Language | Contents |
+|---|---|---|
+| `thd_crc` | C17 | CRC-8/CRC-16/parity kernels (`src/core/crc.c`) |
+| `thd_core` | C++20 | bits, sync, major sync, access units, restart/block parsing, MLP engine, decoder, encoder |
+| `thd_atmos` | C++20 | Evolution frames, OAMD, object model, ADM/DAMF export |
+| `thd_render` | C++20 | speaker layouts, BS.2127-based renderer |
+| `thd_pcm` | C++20 | WAV/W64/RF64 read/write |
+| `thd` | C17 API / C++20 impl | public C API (`include/thd/thd.h`) |
+| `thd-cli` | C++20 | command-line tool |
+| `thd_tests` | C++20 | unit, vector and differential tests (CTest) |
 
 ## Component diagram
 
 ```mermaid
 flowchart LR
-  subgraph IO["thd-pcm (PCM / container I/O)"]
+  subgraph IO["thd_pcm (PCM / container I/O)"]
     WAVR[WAV/W64/RF64 reader]
     WAVW[WAV/W64/RF64 writer]
     ADM[ADM BWF writer]
   end
 
-  subgraph CORE["thd-core"]
+  subgraph CORE["thd_core"]
     BR[bits::BitReader]
     BW[bits::BitWriter]
     CRC[crc: CRC-16 major sync / CRC-8 substream / CRC-8 restart / parity]
@@ -28,14 +40,14 @@ flowchart LR
     ENC[encoder: AU assembly, major sync, FIFO control]
   end
 
-  subgraph ATMOS["thd-atmos"]
+  subgraph ATMOS["thd_atmos"]
     EVO[evolution: EXTRA_DATA payload framing]
     OAMD[oamd: ETSI TS 103 420 syntax]
     OBJ[object model: elements, beds, ISF, dynamic objects, timeline]
     AEXP[export: ADM BWF / DAMF]
   end
 
-  subgraph REND["thd-render"]
+  subgraph REND["thd_render"]
     LAY[layouts: BS.2051 + 5.1.2 … 9.1.6]
     PAN[BS.2127 point-source / allocentric panner]
     MIX[renderer: objects+beds -> speakers]
@@ -72,24 +84,28 @@ flowchart LR
   CLI --> IO
 ```
 
-## Crate dependency diagram
+## Target dependency diagram
 
 ```mermaid
 flowchart TD
-  cli[thd-cli] --> core[thd-core]
-  cli --> atmos[thd-atmos]
-  cli --> render[thd-render]
-  cli --> pcm[thd-pcm]
+  cli[thd-cli] --> capi[thd C API]
+  cli --> pcm[thd_pcm]
+  capi --> core[thd_core]
+  capi --> atmos[thd_atmos]
+  capi --> render[thd_render]
+  core --> crc[thd_crc C17]
   atmos --> core
   render --> atmos
-  pcm
-  tests[tests/ differential: ffmpeg, truehd crate] -.dev only.-> core
+  tests[thd_tests: unit, vectors, ffmpeg differential] -.test only.-> core
+  tests -.-> atmos
+  tests -.-> render
 ```
 
-`thd-render` depends only on the object model types from `thd-atmos`, never on
-bitstream parsing. `thd-core` has **no** dependencies outside `std`.
+`thd_render` depends only on the object-model types from `thd_atmos`, never on
+bitstream parsing. `thd_core` depends only on the C/C++ standard libraries.
+FFmpeg is invoked as an external process by tests only; it is never linked.
 
-## Module map (`thd-core`)
+## Module map (`thd_core`)
 
 | Module | Responsibility |
 |---|---|
@@ -108,7 +124,8 @@ bitstream parsing. `thd-core` has **no** dependencies outside `std`.
 
 ## Error-handling and safety policy
 
-- No `unsafe` in `thd-core` / `thd-atmos` (`#![forbid(unsafe_code)]`).
+- No raw pointer arithmetic on input outside `bits` and `crc`; C++ code uses `std::span`, `std::array`, `std::vector`.
+- Exceptions are not thrown by the decoding path; status codes carry errors. The C API never lets an exception escape.
 - All length fields are checked against the actual buffer before use; all arithmetic on bitstream-controlled values uses checked/wrapping operations explicitly, matching the format's defined integer widths.
 - Resource limits: max access-unit size is 4095 words (12-bit field); max channels 16; max blocks per segment 4; allocation sizes derive only from these bounded values.
 - Decoder errors are typed and positional. Streaming decoding resynchronises at the next major sync after an error and reports what was concealed (silence output for lost access units, signalled to the caller).

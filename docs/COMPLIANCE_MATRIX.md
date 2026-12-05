@@ -13,7 +13,7 @@ Status keys:
 
 Source keys refer to `docs/FEASIBILITY.md` §2.
 
-Last updated: Day 1 (2026-12-05). Nothing is implemented yet.
+Last updated: Day 1 (2026-12-05). Nothing is implemented yet. Toolchain: C++20/C17, MinGW-w64 GCC, CMake.
 
 | # | Feature | Spec source | Status | Evidence / blocker |
 |---|---|---|---|---|

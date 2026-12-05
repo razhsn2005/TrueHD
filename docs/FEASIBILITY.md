@@ -12,7 +12,7 @@ either quoted from a source in the inventory (§2) or marked as an inference.
 | External bitstream (access units, major/minor sync, substream directory, CRCs, parity, EXTRA_DATA framing, file format) | **Feasible, publicly specified** | Dolby's *TrueHD High-Level Bitstream Description* (2018) gives the syntax and CRC polynomials. |
 | Internal coding (block header, decoding parameters, matrices, FIR/IIR prediction filters, Huffman codebooks, LSB bypass, noise, output shift) | **Feasible, but not from a Dolby document** | Dolby's public doc says it "does not address details of the core audio encoding and decoding algorithm". The only public sources are independent implementations (FFmpeg `mlpdec.c`, LGPL; `truehd` crate, Apache-2.0), the 1999 AES MLP paper and the (largely expired) MLP patents. Implementation must be validated bit-exact against those independent decoders on independent streams. |
 | Conventional decoder (2/6/8-ch presentations) | **Feasible and verifiable** | Two independent decoders and public test vectors (FFmpeg FATE suite) exist. |
-| 16-channel (Atmos) presentation audio | **Feasible and verifiable** | Substream 3 (`restart_sync_word` 0x31EC) uses the same MLP engine; its channel meaning (beds / ISF / dynamic-object count) is in Dolby's public doc. `truehd` crate decodes it for differential testing. |
+| 16-channel (Atmos) presentation audio | **Feasible and verifiable** | Substream 3 (`restart_sync_word` 0x31EC) uses the same MLP engine; its channel meaning (beds / ISF / dynamic-object count) is in Dolby's public doc. FFmpeg does not output it; verification uses the in-band `lossless_check` and, if the user supplies one, a prebuilt `truehdd` binary as an external oracle. |
 | Atmos object metadata (OAMD) | **Partially feasible** | OAMD payload syntax is public in **ETSI TS 103 420** (E-AC-3 object carriage). Its use inside TrueHD is claimed by an independent reverse-engineered implementation, not by a Dolby TrueHD document. |
 | Carriage of OAMD in TrueHD ("Evolution" frames in EXTRA_DATA) | **Undocumented publicly** | Only known from the reverse-engineered, Apache-2.0 `truehd` crate. Can be implemented with attribution, but cannot be called normative. Contains an `EvoProtection` structure whose semantics may block independent *encoding* (see §5.6). |
 | "Recover the original objects" | **Not possible by design — clarified** | TrueHD Atmos does not carry the mixer's original objects (up to 118/128). The encoder spatially codes them into ≤16 elements. The decoder can recover exactly those transmitted elements and their metadata, losslessly. Nothing more exists in the bitstream. |
@@ -60,7 +60,7 @@ we use it for, I = informative, R = reverse-engineered evidence.
 | # | Implementation | Licence | Provenance | Covers | Use in this project |
 |---|---|---|---|---|---|
 | R1 | FFmpeg `libavcodec/mlpdec.c`, `mlp.c`, `mlpdsp.c`, `mlp_parse.c`, `mlpenc.c` | LGPL-2.1+ | Reverse-engineered | Decoder for FBA/FBB up to 8 channels (substreams 0–2); experimental encoder | **Reference decoder for differential tests** (local build N-126207, 2026-08-18). Not linked; called as an external tool in tests only. Our code is written independently — no LGPL code copied. |
-| R2 | `truehd` crate 0.8.1 (2026-12-03) / `truehdd` CLI | Apache-2.0 | Reverse-engineered (author: started from FFmpeg, then a newer decoder) | All four substreams incl. 16-ch presentation, Evolution frames, OAMD (via `oamd` crate), DAMF output | **Second independent decoder**, and the only public evidence for Evolution/OAMD carriage. Used for differential tests (dev-dependency or external binary). |
+| R2 | `truehd` crate 0.8.1 (2026-12-03) / `truehdd` CLI | Apache-2.0 | Reverse-engineered (author: started from FFmpeg, then a newer decoder) | All four substreams incl. 16-ch presentation, Evolution frames, OAMD (via `oamd` crate), DAMF output | **Second independent decoder**, and the only public evidence for Evolution/OAMD carriage. Optional external oracle only (a prebuilt binary supplied by the user); cannot be built here because Rust is excluded by project policy. Never a dependency. |
 | R3 | Cavern (VoidXH) | Custom/OSS | Independent | Atmos rendering, E-AC-3 JOC; TrueHD support unconfirmed | Optional render comparison |
 | R4 | Dolby Reference Player, Dolby Media Encoder, Dolby Atmos Renderer | Proprietary | Dolby | Reference decoding / encoding / rendering | **Never a dependency.** User may run manually and supply outputs for comparison. |
 
@@ -141,16 +141,36 @@ ADM BWF export, renderer (ITU-R BS.2127).
 - `truehd` (Apache-2.0) may be used as a test dependency. If any structure is derived from it, attribution goes in `NOTICE`.
 - Core MLP patents date from 1996–1998 and are expected to have expired. Atmos-era patents (spatial coding, object metadata carriage) are likely in force. Commercial distribution of an Atmos decoder or encoder may need a Dolby licence — the user must clear this.
 
-## 7. Language decision
+## 7. Language and toolchain decision
 
-**Rust** (stable, edition 2021), Cargo workspace.
+**Revised 2026-12-05 by user directive** (supersedes the Day 1 draft that proposed Rust).
 
-- Memory safety without GC, which is what a fuzz-exposed decoder of untrusted input needs (no crash on malformed input = no UB).
-- C-level performance; `i32`/`i64` arithmetic with explicit wrapping/checked operations makes integer-overflow policy visible.
-- First-class tooling: `cargo test`, `cargo fuzz` (libFuzzer), `cargo bench`/criterion, Miri, `cbindgen` for a C API.
-- Portable to Windows/Linux/macOS from the same source.
-- The second reference decoder (R2) is a Rust crate, which simplifies differential testing.
+| Item | Choice |
+|---|---|
+| Primary language | **C++20** (codec engine, parser, encoder, decoder, Atmos, renderer, CLI) |
+| Secondary language | **C17** for low-level, ABI-sensitive components: CRC/parity kernels and the public C API header |
+| Compilers | **GCC / G++ (MinGW-w64)** only — verified: GCC 16.2.0, MSYS2 UCRT64, target `x86_64-w64-mingw32` |
+| Build system | **CMake** (≥ 3.24), generator `MinGW Makefiles`, compilers selected explicitly |
+| Version control | Git |
+| Target | Windows 11 x64 first; source kept portable to Linux/macOS GCC |
+| Forbidden | Rust/Cargo, MSVC, Visual Studio C++ compiler, Clang/LLVM, any Rust-based dependency or build step |
 
-Rejected: C/C++ (memory-safety risk on a hostile-input parser), Python (too slow for multichannel 192 kHz encoding; fine for test scripts), Go (GC pauses, weaker SIMD story).
+How the requirements that motivated Rust are met in C++20/C17:
 
-**Environment status:** Rust is **not installed** on this machine. MSVC Build Tools are absent; MSYS2 UCRT64 GCC is present (`D:\msys64\ucrt64`), so the `x86_64-pc-windows-gnu` or `-msvc` toolchain via rustup is required. Installing it needs the user's approval.
+- *Memory safety on hostile input*: all bitstream access goes through a bounds-checked `BitReader` that never reads past its span (it latches an overrun flag instead); container sizes derive only from bounded bitstream fields; no raw pointer arithmetic outside `bits` and `crc`; `std::span`/`std::array` instead of pointer+length in C++ code.
+- *Integer-overflow policy*: sample arithmetic uses `int64_t` accumulators with explicit, documented wrap/clip points matching the format; GCC `-ftrapv`-style checks are replaced by explicit range checks plus a UBSan trap build (`-fsanitize=undefined -fsanitize-trap=undefined`, supported by MinGW GCC).
+- *Fuzzing*: libFuzzer is Clang-only and therefore excluded. A self-contained mutation fuzzer harness (`tests/fuzz/`) built with GCC drives the decoder; AFL++ (`afl-g++-fast` GCC plugin mode) can be used on Linux.
+- *C API*: `include/thd/thd.h` is plain C17, `extern "C"`, opaque handles, no exceptions across the boundary.
+- *Static runtime*: executables are linked with `-static` so they run outside the MSYS2 shell without `libstdc++-6.dll`/`libgcc_s_seh-1.dll`.
+
+Independent oracle impact: the `truehd`/`truehdd` crates (R2) can no longer be built here, because that would need Rust. FFmpeg (R1) stays the primary differential oracle. The in-band `lossless_check` value in every restart header (computed by the original encoder) is used as a second, encoder-side bit-exactness check, which also covers the 16-channel substream that FFmpeg does not output. If the user supplies a prebuilt `truehdd.exe`, the test suite can use it as an optional external oracle; it is never a build dependency.
+
+Build:
+
+```
+cmake -S . -B build -G "MinGW Makefiles" -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+```
+
+Do not reuse a build directory configured with another compiler; CMake caches the compiler choice. The top-level `CMakeLists.txt` refuses to configure with any compiler other than GNU.
