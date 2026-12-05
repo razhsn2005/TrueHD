@@ -27,8 +27,19 @@ int pclose(FILE*);
 #endif
 
 namespace {
+// cmd.exe (used by _popen) strips the first and last quote of a command line
+// that contains more than two quotes; wrapping the whole line in one extra
+// pair keeps quoted program paths intact.
+std::string shell_wrap(const std::string& cmd) {
+#ifdef _WIN32
+    return "\"" + cmd + "\"";
+#else
+    return cmd;
+#endif
+}
+
 bool run_capture(const std::string& cmd, std::string& out) {
-    FILE* p = THD_POPEN(cmd.c_str(), "r");
+    FILE* p = THD_POPEN(shell_wrap(cmd).c_str(), "r");
     if (!p)
         return false;
     out.clear();
@@ -141,7 +152,7 @@ int ffmpeg_bit(thd::ChannelLabel l) {
 }
 
 bool read_pipe_binary(const std::string& cmd, std::vector<unsigned char>& out) {
-    FILE* p = THD_POPEN(cmd.c_str(), "rb");
+    FILE* p = THD_POPEN(shell_wrap(cmd).c_str(), "rb");
     if (!p)
         return false;
     out.clear();
@@ -231,6 +242,49 @@ TEST_CASE("ffmpeg_diff", "pcm_bit_exact_for_every_presentation") {
             // padding test vector consisting of digital silence and is exempt.
             if (std::string(v.file) != "spdifenc-branch-padding.thd")
                 CHECK(energy > 0);
+            ++compared;
+        }
+    });
+    if (!compared)
+        SKIP("no vectors present");
+}
+
+TEST_CASE("ffmpeg_diff", "wav_w64_rf64_files_read_back_bit_exact") {
+    // thd-cli writes each container; FFmpeg reads the file back. The PCM
+    // must equal FFmpeg's own TrueHD decode byte for byte, which checks the
+    // container structure, sample serialisation, channel reordering and the
+    // speaker mask (FFmpeg orders channels by mask bit).
+    std::string ver;
+    if (!run_capture(ffmpeg() + " -hide_banner -version", ver))
+        SKIP("ffmpeg not available (set THD_FFMPEG)");
+    int compared = 0;
+    thdtest::for_each_vector([&](const thdtest::VectorInfo& v) {
+        const std::string path = thdtest::vector_path(v.file);
+        std::vector<unsigned char> probe;
+        if (!thdtest::read_file(path, probe))
+            return;
+        std::vector<unsigned char> ref;
+        REQUIRE(read_pipe_binary(ffmpeg() + " -v error -f truehd -i \"" + path + "\" -f s32le -", ref));
+        std::string ref_layout;
+        run_capture(ffprobe() + " -v error -f truehd -show_entries stream=channel_layout -of csv=p=0 \"" + path + "\"",
+                    ref_layout);
+        for (const char* ext : {"wav", "w64", "rf64"}) {
+            std::string base = v.file;
+            for (auto& c : base)
+                if (c == '/' || c == '\\') c = '_';
+            const std::string out = std::string(THD_TEST_TMP) + "/" + base + "." + ext;
+            std::string log;
+            const std::string cmd = std::string("\"") + THD_CLI_PATH + "\" decode \"" + path + "\" \"" + out + "\" 2>&1";
+            run_capture(cmd, log); // exit status 10 is expected for vectors with junk/truncation
+            std::vector<unsigned char> back;
+            REQUIRE(read_pipe_binary(ffmpeg() + " -v error -i \"" + out + "\" -f s32le -", back));
+            std::string layout;
+            run_capture(ffprobe() + " -v error -show_entries stream=channel_layout -of csv=p=0 \"" + out + "\"", layout);
+            const bool same = back == ref;
+            std::printf("  %-28s %-4s %zu bytes PCM %s, layout %s", v.file, ext, back.size(),
+                        same ? "identical" : "DIFFERENT", layout.c_str());
+            CHECK(same);
+            CHECK(layout == ref_layout);
             ++compared;
         }
     });

@@ -13,7 +13,7 @@ Status keys:
 
 Source keys refer to `docs/FEASIBILITY.md` §2.
 
-Last updated: Day 4 (2026-12-05). Toolchain: C++20/C17, MinGW-w64 GCC 16.2, CMake.
+Last updated: Day 5 (2026-12-05). Toolchain: C++20/C17, MinGW-w64 GCC 16.2, CMake.
 
 "Independent vectors" = the four FBA streams from the FFmpeg FATE suite (`atmos.thd`, `truehd_5.1.raw`, `ticket-1726-monocut.thd`, `spdifenc-branch-padding.thd`) plus three Blu-ray streams from the FFmpeg sample archive (`ff7`, `eva`, `vc1`), all produced by commercial encoders.
 
@@ -43,10 +43,10 @@ Last updated: Day 4 (2026-12-05). Toolchain: C++20/C17, MinGW-w64 GCC 16.2, CMak
 | 22 | 8-ch presentation decode | — | IV | Bit-exact vs FFmpeg for 7.1 (`atmos.thd`) and 6.1 (`eva`); lossless_check of `eva` substream 2 |
 | 23 | 16-ch presentation decode (substream 3) | S1 + R2 | IU / AR | Decodes; plausible levels; LFE equals 7.1 LFE. **Unverified**: only one Atmos vector, with a single restart interval (no lossless_check comparison possible) and no independent 16-ch decoder available |
 | 24 | Multi-substream combined presentations | S1 Tables 14–16 | IV (up to 8-ch) | All vectors build presentations across substreams (0+1, 0+1+2); bit-exact vs FFmpeg |
-| 25 | 44.1/48/88.2/96/176.4/192 kHz | S1 Table 3 | NI | Only 48 kHz and 44.1 kHz (FBB) vectors available |
-| 26 | 16/20/24-bit | — | PI | Decoder is bit-depth agnostic (≤ 24-bit output); measured effective depth reported (FF7/Eva: 16-bit material in 24-bit words). No 20-bit independent vector |
-| 27 | Streaming decoder API | — | IU | `thd::Decoder` push/next; chunked decode (1 B … 64 KiB) equals whole-file decode |
-| 28 | Error recovery / resync | S1 §2.8 | IU | Framing resync + decoder concealment (silence until next restart), tested with random corruption of independent vectors |
+| 25 | 44.1/48/88.2/96/176.4/192 kHz | S1 Table 3 | IV (48 kHz) / IU (others) | All rates are parsed and decoded (rate only changes the access-unit length); only 48 kHz FBA streams are available as independent vectors |
+| 26 | 16/20/24-bit | — | IV (16-in-24, 24) / IU (20) | Decoder output is 24-bit; 16-bit and 20-in-24 output written only when lossless. FF7/Eva (16-bit material) written as 16-bit files are bit-exact vs FFmpeg. No 20-bit independent vector |
+| 27 | Streaming decoder API | — | IV | `thd::Decoder` push/next/next_unit; chunked = whole; output bit-exact vs FFmpeg |
+| 28 | Error recovery / resync | S1 §2.8 | IU | Resync, concealment, measured gap fill (timeline preserved, all undamaged samples identical to the clean decode), lost intervals marked unverifiable; tested by corrupting independent vectors. No independently damaged reference streams |
 | 29 | MLP FBB (DVD-Audio) syntax | S3 (L) | NI | Out of scope. FBB streams are detected and skipped, never mis-parsed (tested on `luckynight-partial.mlp`) |
 | 30 | Evolution frames (EXTRA_DATA payload) | AD (R2 only) | NI | Reverse-engineered only |
 | 31 | OAMD parsing | S6 | NI | Applicability to TrueHD per R2 |
@@ -62,8 +62,14 @@ Last updated: Day 4 (2026-12-05). Toolchain: C++20/C17, MinGW-w64 GCC 16.2, CMak
 | 41 | Atmos encoder: spatial coding (>16 objects) | AD / AL | NI | Proprietary Dolby algorithm |
 | 42 | Atmos encoder: backward-compatible presentations | S8 | NI | Via BS.2127 renderer (not Dolby-identical) |
 | 43 | Renderer (BS.2127-based), layouts 5.1 … 9.1.6 | S8 | NI | |
-| 44 | CLI | — | PI | `info`, `verify`, `inspect [--detailed]`, `scan` |
-| 45 | C API | — | NI | |
+| 44 | CLI | — | PI | `info`, `verify`, `inspect`, `scan`, `decode` (WAV/W64/RF64/raw, all presentations, exit codes). Encode/render: later days |
+| 45 | C API | — | PI (decoder) | `include/thd/thd.h`: opaque handle, versioned structs, frames, labels, report; static lib + DLL; C17 header test and C example run in CTest; bit-exact vs C++ decoder. No encoder/renderer API yet |
 | 46 | Fuzzing | — | NI | |
 | 47 | Dolby conformance suite | S4 | AL | Licensed |
 | 48 | Hardware (AVR / BD player) interoperability | — | AI | Needs user's equipment |
+| 49 | WAV output (RIFF, WAVE_FORMAT_EXTENSIBLE, masks) | Microsoft WAVE / EXTENSIBLE | IV | Byte-level header tests; FFmpeg reads back bit-exact with correct layout on all 7 vectors |
+| 50 | RF64 output (ds64, in-place promotion from WAV) | EBU Tech 3306 | IV (small) / IU (> 4 GiB) | Header fields tested; FFmpeg reads back bit-exact. Sizes above 4 GiB tested by simulated sizes only (no multi-GB fixture) |
+| 51 | W64 output | Sony Wave64 | IV (small) / IU (> 4 GiB) | GUIDs, 64-bit sizes, 8-byte alignment tested; FFmpeg reads back bit-exact |
+| 52 | All-presentations single-pass decode | — | IV | Each presentation equals its individual decode; 2/6/8-ch outputs bit-exact vs FFmpeg |
+| 53 | Timeline: splices, gaps, zero_samples, concealment | S1 §2.7 | IU | Splice vector: discontinuity reported, not filled; damage: measured fill. zero_samples has no independent vector |
+| 54 | Error/exit-code reporting | — | IU | Exit codes 0/2–7/10–13 documented; lossless failure reproduced by a crafted bit change with repaired parity/CRC |

@@ -1,0 +1,104 @@
+# thd-cli
+
+Command-line front end of the codec library. Built as `build/thd-cli.exe`.
+
+```
+thd-cli info    <file|->
+thd-cli verify  <file|->
+thd-cli inspect <file|-> [--detailed]
+thd-cli scan    <file|->
+thd-cli decode  <file|-> <out|-> [options]
+thd-cli decode  <file|-> <directory> --all-presentations [options]
+```
+
+`-` reads stdin / writes stdout. Input is a Dolby TrueHD elementary stream
+(`.thd`/`.mlp`, optionally with an SMPTE timestamp header). Containers (MKV,
+M2TS) are not demultiplexed yet; extract the stream first, for example
+`ffmpeg -i in.mkv -map 0:a:0 -c copy -f truehd out.thd`.
+
+## info / verify / inspect / scan
+
+- `info` — stream configuration, every presentation with channel labels,
+  Atmos signalling (Atmos content is **not** decoded or verified yet),
+  timing/FIFO model, integrity counters, per-substream reconstruction results
+  (lossless_check, measured peak bits and unused LSBs).
+- `verify` — runs every structural check and reconstructs all substreams.
+  Exit 0 only if everything passes. The last line says whether the
+  lossless_check could be compared: `VERIFY PASSED (structure and
+  lossless_check)` or `VERIFY PASSED (structure); lossless_check UNVERIFIED
+  for N substream(s)` (streams with fewer than two restart points per
+  substream cannot be verified this way).
+- `inspect [--detailed]` — per access unit, substream and block.
+- `scan` — framing and check words only.
+
+## decode
+
+| Option | Meaning |
+|---|---|
+| `--presentation best8\|best\|2\|6\|8\|16` | Presentation to output. `best8` (default): largest 2/6/8-ch presentation, what a legacy decoder plays. `best`: largest including 16-ch. A number selects one presentation; exit 6 if it is not in the stream. |
+| `--all-presentations` | Decode every presentation in **one pass** (each access unit is reconstructed once) and write `<dir>/<stem>.<2ch\|6ch\|8ch\|16ch>.<ext>`. Presentations signalled as copies of a smaller one are identical to it and are not written; this is reported. |
+| `--format wav\|w64\|rf64\|raw` | Container. Default: from the output extension (`.wav`, `.w64`, `.rf64`, `.raw`/`.pcm`), otherwise `wav`. |
+| `--bits 16\|20\|24\|32` | 16 = 16-bit container; 20 = 20 valid bits in a 24-bit container; 24 = 24-bit (default); 32 = 24-bit data MSB-aligned in a 32-bit container, declared as 32 valid bits. The decoder's output is 24-bit; narrower outputs are written only if every dropped bit is zero; otherwise decoding stops with exit 7 (nothing is truncated or dithered). |
+| `--keep-order` | Keep the decoder's channel order (Dolby's order for the presentation). If that differs from WAVE speaker-mask order, no speaker mask is written. |
+| `--no-gap-fill` | Do not insert silence for audio lost to damage; report the timeline jump instead. |
+| `--max-gap SECONDS` | Largest gap that is filled (default 10). |
+| `--require-verified` | Exit 13 if any substream's lossless_check could not be compared. |
+
+### Containers and channel layout
+
+- **WAV**: RIFF/WAVE. A `JUNK` chunk of the size of an RF64 `ds64` chunk is
+  reserved; if the data exceeds the 4 GiB RIFF limit the file is converted
+  to RF64 in place when it is closed (EBU Tech 3306). On a pipe, sizes are
+  written as `0xFFFFFFFF` (unknown).
+- **RF64**: always RF64 with a `ds64` chunk (64-bit RIFF size, data size,
+  sample count).
+- **W64**: Sony Wave64 (64-bit chunk sizes, GUID chunk IDs). Needs a
+  seekable output.
+- **raw**: headerless little-endian PCM in decoder channel order.
+- `WAVE_FORMAT_EXTENSIBLE` is used when there are more than two channels, a
+  container wider than 16 bits, valid bits different from the container, or
+  a speaker mask.
+- **Speaker mask**: written only if every channel has a distinct standard
+  WAVE speaker position. The channels are then stored in mask order (for
+  example 7.1 becomes FL FR FC LFE BL BR SL SR; Dolby's Ls/Rs are the side
+  pair, Lb/Rb the back pair). Lt/Rt are stored as FL/FR (Dolby's bitstream
+  description says they are usable directly as L/R feeds). Binaural signals,
+  top-side, wide, surround-direct, LFE2 channels and every channel of the
+  16-ch presentation (objects, ISF, beds mixed with objects) get **no mask**
+  (`dwChannelMask = 0`) and keep the decoder order.
+- The actual channel order and the presentation are written to a `LIST/INFO`
+  `ICMT` comment in WAV and RF64 (shown by ffprobe as `comment`), and to the
+  decode report. W64 has no comment chunk.
+
+### Timeline
+
+One output file is one continuous PCM timeline:
+
+- each access unit contributes its samples (fewer in a final unit with
+  `zero_samples`);
+- an access unit whose substreams cannot be decoded becomes silence
+  (concealed);
+- access units lost to damage are replaced by silence of the measured length
+  (from the next restart header's output timing), up to `--max-gap`;
+- splices (a timing jump at a clean restart point) are **not** filled; the
+  output continues directly and the report lists the output sample position
+  of each discontinuity. WAV cannot carry this timing; the C/C++ API exposes
+  it per frame.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Clean: decoded, no damage, every comparable lossless_check passed (see the `result:` line for whether checks were comparable) |
+| 2 | Usage error |
+| 3 | Input cannot be opened or read |
+| 4 | Output cannot be created or written |
+| 5 | No Dolby TrueHD (FBA) stream found |
+| 6 | Requested presentation not in the stream, or layout changed mid-stream |
+| 7 | Samples do not fit the requested `--bits` (nothing was truncated) |
+| 10 | Warnings: audio intact, but leading junk, a truncated tail or splices |
+| 11 | Concealment: silence substituted for damaged or lost audio |
+| 12 | A lossless_check failed: the output is not the encoded audio |
+| 13 | With `--require-verified`: some substream had no comparable lossless_check |
+
+The final stderr line is `result: <outcome>, <lossless status> (exit N)`.

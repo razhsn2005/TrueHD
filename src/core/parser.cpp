@@ -19,6 +19,19 @@ Status StreamParser::next(ParsedAccessUnit& out) {
     ++stats_.units;
     stats_.bytes += ai.length_bytes;
 
+    // Access units lost while resynchronising were never reconstructed, so
+    // the lossless-check interval they belong to cannot be verified: mark it
+    // invalid (reported as "unverifiable", not as a failure). Bytes skipped
+    // before the first unit belong to no interval.
+    const SplitterStats& fs = split_.stats();
+    if (stats_.units > 1 && (fs.bytes_skipped != seen_skipped_ || fs.resyncs != seen_resyncs_)) {
+        for (auto& st : st_)
+            st.lossless_valid = false;
+        ++stats_.lossless_intervals_invalidated;
+    }
+    seen_skipped_ = fs.bytes_skipped;
+    seen_resyncs_ = fs.resyncs;
+
     // Framing-level check words.
     if (!ai.check_nibble_ok()) ++stats_.check_nibble_failures;
     if (ai.is_major_sync && !ai.major.crc_ok()) ++stats_.major_sync_crc_failures;

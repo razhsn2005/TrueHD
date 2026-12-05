@@ -63,6 +63,7 @@ struct ParseStats {
     uint64_t segments = 0, segments_failed = 0, blocks = 0;
     std::array<uint64_t, 32> issue_counts{}; // indexed by mlp::Issue
     uint64_t major_sync_changes = 0;    // stream configuration changed
+    uint64_t lossless_intervals_invalidated = 0; // framing loss made an interval unverifiable
     bool terminator_seen = false;
     unsigned zero_samples = 0;
     TimingStats timing;
@@ -100,6 +101,7 @@ private:
     uint32_t last_format_info_ = 0;
     uint8_t last_substream_info_ = 0, last_substreams_ = 0;
     unsigned units_since_major_ = 0;
+    uint64_t seen_skipped_ = 0, seen_resyncs_ = 0;
 
     // timing
     bool have_time_ = false;

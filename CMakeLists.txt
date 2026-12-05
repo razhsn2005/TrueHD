@@ -70,9 +70,38 @@ add_library(thd_core STATIC
 target_include_directories(thd_core PUBLIC src/core)
 target_link_libraries(thd_core PUBLIC thd_crc PRIVATE thd_warnings)
 
+# --- PCM file output ------------------------------------------------------------
+add_library(thd_pcm STATIC src/pcm/pcm_writer.cpp)
+target_include_directories(thd_pcm PUBLIC src/pcm)
+target_link_libraries(thd_pcm PUBLIC thd_core PRIVATE thd_warnings)
+
+# --- Public C API ---------------------------------------------------------------
+# Static library (default for the CLI/examples) and a DLL for other applications.
+add_library(thd STATIC src/capi/thd_capi.cpp)
+target_include_directories(thd PUBLIC include)
+target_link_libraries(thd PUBLIC thd_core PRIVATE thd_warnings)
+
+option(THD_BUILD_SHARED "Build the C API as a shared library (libthd.dll)" ON)
+if(THD_BUILD_SHARED)
+  add_library(thd_shared SHARED src/capi/thd_capi.cpp)
+  set_target_properties(thd_shared PROPERTIES OUTPUT_NAME thd)
+  target_include_directories(thd_shared PUBLIC include)
+  target_compile_definitions(thd_shared PUBLIC THD_SHARED PRIVATE THD_BUILDING)
+  target_link_libraries(thd_shared PRIVATE thd_core thd_warnings)
+  if(MINGW)
+    target_link_options(thd_shared PRIVATE -static)
+  endif()
+endif()
+
+# --- C17 example ------------------------------------------------------------------
+add_executable(thd_decode_example examples/c/thd_decode_example.c)
+target_link_libraries(thd_decode_example PRIVATE thd thd_warnings)
+set_target_properties(thd_decode_example PROPERTIES LINKER_LANGUAGE CXX)
+thd_executable_options(thd_decode_example)
+
 # --- CLI ---------------------------------------------------------------------
 add_executable(thd-cli tools/cli/main.cpp)
-target_link_libraries(thd-cli PRIVATE thd_core thd_warnings)
+target_link_libraries(thd-cli PRIVATE thd_core thd_pcm thd_warnings)
 thd_executable_options(thd-cli)
 
 # --- Tests -------------------------------------------------------------------

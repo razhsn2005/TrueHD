@@ -4,6 +4,27 @@
 
 namespace thd {
 
+const char* to_string(DecodeOutcome o) noexcept {
+    switch (o) {
+    case DecodeOutcome::LosslessFailure: return "lossless check FAILED";
+    case DecodeOutcome::Concealed: return "decoded with concealment";
+    case DecodeOutcome::Warnings: return "decoded with warnings";
+    case DecodeOutcome::Clean: return "clean";
+    }
+    return "?";
+}
+
+DecodeOutcome DecoderReport::outcome() const noexcept {
+    if (lossless_failed)
+        return DecodeOutcome::LosslessFailure;
+    if (concealed_units || gap_fills || segments_failed || damaged_bytes_skipped || resyncs)
+        return DecodeOutcome::Concealed;
+    if (leading_bytes_skipped || truncated_tail_bytes || discontinuities || check_word_failures ||
+        restart_crc_failures)
+        return DecodeOutcome::Warnings;
+    return DecodeOutcome::Clean;
+}
+
 Decoder::Decoder(DecoderOptions opt) : opt_(opt) {
     parser_.set_observer(this);
 }
@@ -12,13 +33,16 @@ void Decoder::select_presentation(const MajorSyncInfo& m) {
     const bool mono = m.substreams > 0 && parser_.substream(0).restart_seen &&
                       parser_.substream(0).rh.max_matrix_chan == 0;
     pres_ = describe_presentations(m, mono);
+    sample_rate_ = sampling_rate_hz(m.format_info.audio_sampling_frequency);
     checked_.fill(false);
     for (const auto& p : pres_)
         if (p.present && p.legal)
             checked_[p.top_substream] = true;
 
     int want = -1;
-    auto avail = [&](int k) { return pres_[static_cast<std::size_t>(k)].present && pres_[static_cast<std::size_t>(k)].legal; };
+    auto avail = [&](int k) {
+        return pres_[static_cast<std::size_t>(k)].present && pres_[static_cast<std::size_t>(k)].legal;
+    };
     switch (opt_.presentation) {
     case PresentationChoice::Best:
         for (int k = 3; k >= 0 && want < 0; --k)
@@ -90,7 +114,81 @@ void Decoder::on_substream(unsigned index, mlp::SubstreamState&, mlp::SampleBuff
     }
 }
 
-Status Decoder::next(DecodedFrame& out) {
+void Decoder::build_frame(unsigned k, const ParsedAccessUnit& pu, DecodedFrame& f) {
+    const Presentation& p = pres_[k];
+    f = DecodedFrame{};
+    f.index = pu.au.index;
+    f.presentation = p.kind;
+    f.top_substream = p.top_substream;
+    f.copy = p.copy;
+    f.sample_rate = sample_rate_;
+    f.output_time = pu.output_time;
+    f.output_time_known = pu.output_time_known;
+    bool good = true;
+    for (unsigned j = 0; j <= p.top_substream; ++j)
+        good = good && ok_[j];
+    const auto& o = out_[p.top_substream];
+    unsigned channels = good ? o.channels : last_channels_[k];
+    if (channels == 0)
+        channels = static_cast<unsigned>(p.channels.size()); // nothing decoded yet: signalled count
+    const unsigned zs = std::min(zero_samples_[p.top_substream], pu.samples);
+    f.channels = channels;
+    f.samples = pu.samples - zs;
+    f.pcm.assign(static_cast<std::size_t>(f.samples) * channels, 0);
+    if (good) {
+        for (unsigned i = 0; i < f.samples; ++i)
+            for (unsigned c = 0; c < channels; ++c)
+                f.pcm[static_cast<std::size_t>(i) * channels + c] = o.pcm[i][c];
+        last_channels_[k] = channels;
+    } else {
+        f.concealed = true;
+    }
+    if (p.channels.size() == channels) {
+        f.labels = p.channels;
+    } else {
+        // Signalled layout disagrees with the coded channel count: generic labels.
+        for (unsigned c = 0; c < channels; ++c)
+            f.labels.push_back({ChannelKind::Object, static_cast<uint8_t>(c + 1)});
+    }
+    last_labels_[k] = f.labels;
+}
+
+void Decoder::queue_gap(int64_t samples, const ParsedAccessUnit& pu) {
+    // Split into pieces of at most 4096 sample periods to bound memory.
+    while (samples > 0) {
+        const unsigned n = static_cast<unsigned>(std::min<int64_t>(samples, 4096));
+        DecodedUnit g;
+        for (unsigned k = 0; k < 4 && k < pres_.size(); ++k) {
+            if (!pres_[k].present || !pres_[k].legal)
+                continue;
+            g.present[k] = true;
+            DecodedFrame& f = g.frames[k];
+            f.index = pu.au.index;
+            f.presentation = pres_[k].kind;
+            f.top_substream = pres_[k].top_substream;
+            f.copy = pres_[k].copy;
+            f.sample_rate = sample_rate_;
+            f.channels = last_channels_[k] ? last_channels_[k] : static_cast<unsigned>(pres_[k].channels.size());
+            f.labels = last_labels_[k].size() == f.channels ? last_labels_[k] : pres_[k].channels;
+            f.samples = n;
+            f.pcm.assign(static_cast<std::size_t>(n) * f.channels, 0);
+            f.gap_fill = true;
+            f.output_time_known = true;
+            f.output_time = pu.output_time - samples;
+        }
+        pending_.push_back(std::move(g));
+        ++stats_.gap_fills;
+        stats_.gap_samples += n;
+        samples -= n;
+    }
+}
+
+Status Decoder::next_unit(DecodedUnit& out) {
+    if (!pending_.empty()) {
+        out = std::move(pending_.front());
+        pending_.pop_front();
+        return Status::Ok;
+    }
     ParsedAccessUnit pu;
     const Status s = parser_.next(pu);
     if (s != Status::Ok)
@@ -100,13 +198,21 @@ Status Decoder::next(DecodedFrame& out) {
     // changes the 2-ch labels); the selection itself does not change.
     if (ai.is_major_sync)
         select_presentation(*parser_.major());
+    ++stats_.units;
 
-    out = DecodedFrame{};
-    out.index = pu.au.index;
-    out.output_time = pu.output_time;
-    out.output_time_known = pu.output_time_known;
-    ++stats_.frames;
+    // Damage since the previous unit: framing bytes skipped or a resync.
+    const SplitterStats& fs = parser_.framing_stats();
+    bool damaged = false;
+    if (first_unit_) {
+        leading_skipped_ = fs.bytes_skipped;
+        first_unit_ = false;
+    } else {
+        damaged = fs.bytes_skipped != seen_skipped_ || fs.resyncs != seen_resyncs_;
+    }
+    seen_skipped_ = fs.bytes_skipped;
+    seen_resyncs_ = fs.resyncs;
 
+    // Per-substream measurement of the reconstructed signal.
     for (unsigned j = 0; j < ai.substreams && j < kMaxSubstreams; ++j) {
         if (!ok_[j])
             continue;
@@ -123,40 +229,111 @@ Status Decoder::next(DecodedFrame& out) {
         stats_.bits_or[j] |= bits;
     }
 
-    if (selected_ < 0) {
-        out.concealed = true;
-        ++stats_.concealed_frames;
-        return Status::Ok;
+    DecodedUnit cur;
+    bool any_concealed = false;
+    for (unsigned k = 0; k < 4 && k < pres_.size(); ++k) {
+        if (!pres_[k].present || !pres_[k].legal)
+            continue;
+        cur.present[k] = true;
+        build_frame(k, pu, cur.frames[k]);
+        any_concealed = any_concealed || cur.frames[k].concealed;
     }
-    const Presentation& p = pres_[static_cast<std::size_t>(selected_)];
-    out.presentation = p.kind;
-    out.top_substream = p.top_substream;
-    bool good = true;
-    for (unsigned j = 0; j <= p.top_substream; ++j)
-        good = good && ok_[j];
-    const auto& o = out_[p.top_substream];
-    const unsigned channels = good ? o.channels : last_channels_;
-    const unsigned zs = std::min(zero_samples_[p.top_substream], pu.samples);
-    out.channels = channels;
-    out.samples = pu.samples - zs;
-    out.pcm.assign(static_cast<std::size_t>(out.samples) * channels, 0);
-    if (good) {
-        for (unsigned i = 0; i < out.samples; ++i)
-            for (unsigned c = 0; c < channels; ++c)
-                out.pcm[static_cast<std::size_t>(i) * channels + c] = o.pcm[i][c];
-        last_channels_ = channels;
+    if (any_concealed)
+        ++stats_.concealed_units;
+
+    // Timeline.
+    bool gap_queued = false;
+    if (pu.output_time_known) {
+        if (have_expected_ && pu.output_time != expected_output_) {
+            const int64_t delta = pu.output_time - expected_output_;
+            const double max_gap = opt_.max_gap_seconds * sample_rate_;
+            if (damaged && opt_.fill_gaps && delta > 0 && static_cast<double>(delta) <= max_gap) {
+                queue_gap(delta, pu);
+                gap_queued = true;
+            } else {
+                for (auto& f : cur.frames) {
+                    f.discontinuity = true;
+                    f.discontinuity_samples = delta;
+                }
+                ++stats_.discontinuities;
+                if (stats_.discontinuity_positions.size() < 64)
+                    stats_.discontinuity_positions.push_back(static_cast<int64_t>(emitted_samples_));
+            }
+        }
+        expected_output_ = pu.output_time + pu.samples;
+        have_expected_ = true;
+    }
+    if (gap_queued) {
+        pending_.push_back(std::move(cur));
+        out = std::move(pending_.front());
+        pending_.pop_front();
     } else {
-        out.concealed = true;
-        ++stats_.concealed_frames;
+        out = std::move(cur);
     }
-    if (p.channels.size() == channels) {
-        out.labels = p.channels;
-    } else {
-        for (unsigned c = 0; c < channels; ++c)
-            out.labels.push_back({ChannelKind::Object, static_cast<uint8_t>(c + 1)});
-    }
-    stats_.samples += out.samples;
     return Status::Ok;
+}
+
+Status Decoder::next(DecodedFrame& out) {
+    DecodedUnit u;
+    const Status s = next_unit(u);
+    if (s != Status::Ok)
+        return s;
+    if (selected_ < 0)
+        return Status::Unsupported;
+    const unsigned k = static_cast<unsigned>(selected_);
+    if (!u.present[k])
+        return Status::Unsupported;
+    out = std::move(u.frames[k]);
+    ++stats_.frames;
+    if (out.concealed || out.gap_fill)
+        ++stats_.concealed_frames;
+    stats_.samples += out.samples;
+    emitted_samples_ += out.samples;
+    return Status::Ok;
+}
+
+DecoderReport Decoder::report() const {
+    DecoderReport r;
+    const ParseStats& ps = parser_.stats();
+    const SplitterStats& fs = parser_.framing_stats();
+    r.units = stats_.units;
+    r.bytes_in = fs.bytes_in;
+    r.leading_bytes_skipped = stats_.units ? leading_skipped_ : fs.bytes_skipped;
+    r.damaged_bytes_skipped = stats_.units ? fs.bytes_skipped - leading_skipped_ : 0;
+    r.resyncs = fs.resyncs;
+    r.truncated_tail_bytes = fs.truncated_tail_bytes;
+    r.check_word_failures = ps.check_word_failures;
+    r.segments_failed = ps.segments_failed;
+    r.restart_crc_failures = ps.restart_crc_failures;
+    r.concealed_units = stats_.concealed_units;
+    r.gap_fills = stats_.gap_fills;
+    r.gap_samples = stats_.gap_samples;
+    r.discontinuities = stats_.discontinuities;
+    const MajorSyncInfo* m = parser_.first_major();
+    r.no_stream = m == nullptr;
+    r.substreams = m ? m->substreams : 0;
+    for (unsigned j = 0; j < r.substreams && j < kMaxSubstreams; ++j) {
+        r.lossless_compared += stats_.lossless[j].compared;
+        r.lossless_failed += stats_.lossless[j].failed;
+        if (checked_[j] && stats_.lossless[j].compared == 0)
+            ++r.substreams_lossless_unverified;
+        if (checked_[j] && stats_.lossless[j].unverifiable > 1)
+            r.lossless_unverifiable += stats_.lossless[j].unverifiable - 1; // first restart has no interval
+    }
+    if (selected_ >= 0) {
+        const unsigned top = pres_[static_cast<std::size_t>(selected_)].top_substream;
+        const uint32_t mag = stats_.magnitude_or[top], bits = stats_.bits_or[top];
+        unsigned b = 0;
+        while (b < 32 && (mag >> b))
+            ++b;
+        r.measured_peak_bits = b + 1;
+        unsigned z = 0;
+        while (bits && z < 32 && !((bits >> z) & 1u))
+            ++z;
+        r.measured_unused_lsbs = bits ? z : 0;
+    }
+    r.presentation_missing = m && selected_ < 0;
+    return r;
 }
 
 } // namespace thd

@@ -10,7 +10,13 @@
 #include <string>
 #include <vector>
 
+#include <array>
+#include <cstdlib>
+#include <filesystem>
+#include <memory>
+
 #include "decoder.hpp"
+#include "pcm_writer.hpp"
 #include "parser.hpp"
 #include "presentation.hpp"
 
@@ -25,8 +31,25 @@ int usage() {
                  "  thd-cli verify  <file|->\n"
                  "  thd-cli inspect <file|-> [--detailed]\n"
                  "  thd-cli scan    <file|->\n"
-                 "  thd-cli decode  <file|-> <out.raw|-> [--presentation best8|best|2|6|8|16] [--format s24le|s32le]\n"
-                 "                  raw interleaved PCM in decoder channel order (WAV output: Day 5)\n");
+                 "  thd-cli decode  <file|-> <out|-> [options]\n"
+                 "  thd-cli decode  <file|-> <directory> --all-presentations [options]\n"
+                 "\n"
+                 "decode options:\n"
+                 "  --presentation best8|best|2|6|8|16  (default best8: largest 2/6/8-ch)\n"
+                 "  --all-presentations   write <dir>/<stem>.<2ch|6ch|8ch|16ch>.<ext>, one pass\n"
+                 "  --format wav|w64|rf64|raw  (default: from extension, else wav)\n"
+                 "  --bits 16|20|24|32    container/valid bits (default 24; 20 = 20 valid in 24;\n"
+                 "                        32 = 24-bit data MSB-aligned in 32). Fails (exit 7) rather\n"
+                 "                        than drop bits.\n"
+                 "  --keep-order          keep decoder (S1) channel order; no speaker mask\n"
+                 "  --no-gap-fill         report gaps after damage instead of filling with silence\n"
+                 "  --max-gap SECONDS     largest gap filled (default 10)\n"
+                 "  --require-verified    exit 13 if any substream's lossless_check could not be compared\n"
+                 "\n"
+                 "exit codes: 0 clean, 2 usage, 3 input I/O, 4 output I/O, 5 no TrueHD stream,\n"
+                 "  6 presentation not available, 7 data would be lost at --bits,\n"
+                 "  10 warnings (junk/truncation/splices), 11 concealment, 12 lossless_check failed,\n"
+                 "  13 lossless_check not comparable (only with --require-verified)\n");
     return 2;
 }
 
@@ -362,7 +385,14 @@ int cmd_verify(const char* path) {
     if (m->substream_info & 0x80)
         std::printf("[INFO] Atmos object audio/metadata: not decoded (Day 6); only the 16-ch presentation's "
                     "structure was verified\n");
-    std::printf("%s\n", failures ? "VERIFY FAILED" : "VERIFY PASSED (structural)");
+    const DecoderReport rep = dec.report();
+    if (failures)
+        std::printf("VERIFY FAILED\n");
+    else if (rep.substreams_lossless_unverified)
+        std::printf("VERIFY PASSED (structure); lossless_check UNVERIFIED for %u substream(s)\n",
+                    rep.substreams_lossless_unverified);
+    else
+        std::printf("VERIFY PASSED (structure and lossless_check)\n");
     return failures ? 1 : 0;
 }
 
@@ -442,12 +472,63 @@ int cmd_inspect(const char* path, bool detailed) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// decode
+// ---------------------------------------------------------------------------
+// Exit codes (also documented in docs/CLI.md):
+enum ExitCode : int {
+    kExitClean = 0,          // decoded; every comparable lossless check passed; no damage
+    kExitUsage = 2,          // invalid arguments
+    kExitInputIo = 3,        // input cannot be opened or read
+    kExitOutputIo = 4,       // output cannot be created or written
+    kExitNoStream = 5,       // no Dolby TrueHD (FBA) stream found
+    kExitPresentation = 6,   // requested presentation not signalled / layout changed mid-stream
+    kExitDataLoss = 7,       // samples do not fit the requested --bits (nothing was truncated)
+    kExitWarnings = 10,      // audio intact; leading junk, truncated tail or splices reported
+    kExitConcealed = 11,     // silence substituted for damaged or lost audio
+    kExitLosslessFail = 12,  // a lossless_check failed: output differs from the encoded audio
+    kExitUnverified = 13,    // --require-verified: some substream had no comparable lossless_check
+};
+
+struct OutputTarget {
+    std::string path;
+    std::FILE* file = nullptr;
+    std::unique_ptr<pcm::FileSink> sink;
+    pcm::PcmWriter writer;
+    pcm::ChannelMapping mapping;
+    unsigned channels = 0;
+    bool opened = false;
+    uint64_t frames = 0;
+    std::vector<int32_t> reordered;
+};
+
+std::string kind_suffix(PresentationKind k) {
+    switch (k) {
+    case PresentationKind::Ch2: return "2ch";
+    case PresentationKind::Ch6: return "6ch";
+    case PresentationKind::Ch8: return "8ch";
+    case PresentationKind::Ch16: return "16ch";
+    }
+    return "x";
+}
+
+std::string labels_string(const std::vector<ChannelLabel>& v) {
+    std::string s;
+    for (auto& l : v)
+        s += (s.empty() ? "" : " ") + to_string(l);
+    return s;
+}
+
 int cmd_decode(const char* in, const char* outp, int argc, char** argv) {
     DecoderOptions opt;
-    bool s32 = false;
-    for (int i = 0; i + 1 < argc; ++i) {
-        const std::string a = argv[i], v = argv[i + 1];
+    bool all = false, keep_order = false, require_verified = false;
+    unsigned bits = 24;
+    std::string format;
+    for (int i = 0; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto value = [&]() -> std::string { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
         if (a == "--presentation") {
+            const std::string v = value();
             if (v == "best") opt.presentation = PresentationChoice::Best;
             else if (v == "best8") opt.presentation = PresentationChoice::Best8;
             else if (v == "2") opt.presentation = PresentationChoice::Ch2;
@@ -455,46 +536,262 @@ int cmd_decode(const char* in, const char* outp, int argc, char** argv) {
             else if (v == "8") opt.presentation = PresentationChoice::Ch8;
             else if (v == "16") opt.presentation = PresentationChoice::Ch16;
             else return usage();
+        } else if (a == "--all-presentations") {
+            all = true;
         } else if (a == "--format") {
-            if (v == "s32le") s32 = true;
-            else if (v != "s24le") return usage();
+            format = value();
+            if (format != "wav" && format != "w64" && format != "rf64" && format != "raw")
+                return usage();
+        } else if (a == "--bits") {
+            bits = static_cast<unsigned>(std::atoi(value().c_str()));
+            if (bits != 16 && bits != 20 && bits != 24 && bits != 32)
+                return usage();
+        } else if (a == "--require-verified") {
+            require_verified = true;
+        } else if (a == "--keep-order") {
+            keep_order = true;
+        } else if (a == "--no-gap-fill") {
+            opt.fill_gaps = false;
+        } else if (a == "--max-gap") {
+            opt.max_gap_seconds = std::atof(value().c_str());
+        } else {
+            std::fprintf(stderr, "unknown option %s\n", a.c_str());
+            return usage();
         }
     }
-    std::FILE* out = std::strcmp(outp, "-") == 0 ? stdout : std::fopen(outp, "wb");
-    if (!out) {
-        std::perror(outp);
-        return 1;
+    namespace fs = std::filesystem;
+    if (format.empty()) {
+        const std::string ext = all ? std::string() : fs::path(outp).extension().string();
+        format = ext == ".w64" ? "w64" : ext == ".rf64" ? "rf64" : (ext == ".raw" || ext == ".pcm") ? "raw" : "wav";
     }
+    const pcm::Container container = format == "w64"    ? pcm::Container::W64
+                                     : format == "rf64" ? pcm::Container::Rf64
+                                     : format == "raw"  ? pcm::Container::Raw
+                                                        : pcm::Container::Wav;
+    const bool to_stdout = std::strcmp(outp, "-") == 0;
+    if (all && to_stdout) {
+        std::fprintf(stderr, "--all-presentations needs an output directory\n");
+        return kExitUsage;
+    }
+    std::string stem = fs::path(in).stem().string();
+    if (stem.empty() || std::strcmp(in, "-") == 0)
+        stem = "stdin";
+    if (all) {
+        std::error_code ec;
+        fs::create_directories(outp, ec);
+        if (ec) {
+            std::fprintf(stderr, "cannot create directory %s: %s\n", outp, ec.message().c_str());
+            return kExitOutputIo;
+        }
+    }
+
+    std::FILE* fin = open_input(in);
+    if (!fin)
+        return kExitInputIo;
+
     Decoder dec(opt);
-    unsigned channels = 0;
-    std::string layout;
-    bool changed = false;
-    std::vector<unsigned char> bytes;
-    const bool ok = run_decoder(in, dec, [&](const DecodedFrame& fr) {
-        if (channels && fr.channels != channels)
-            changed = true;
-        if (!channels) {
-            channels = fr.channels;
-            for (auto& l : fr.labels)
-                layout += (layout.empty() ? "" : " ") + to_string(l);
+    std::array<OutputTarget, 4> targets;
+    int fatal = 0;
+    std::string fatal_msg;
+
+    auto open_target = [&](OutputTarget& t, const DecodedFrame& f) -> bool {
+        t.channels = f.channels;
+        t.mapping = container == pcm::Container::Raw ? pcm::map_channels(f.labels, true)
+                                                     : pcm::map_channels(f.labels, keep_order);
+        if (container == pcm::Container::Raw) { // raw keeps decoder order, no mask
+            t.mapping.mask = 0;
+            for (unsigned c = 0; c < f.channels; ++c) t.mapping.order[c] = c;
+            t.mapping.file_labels = f.labels;
+            t.mapping.reordered = false;
         }
-        bytes.clear();
-        for (int32_t v : fr.pcm) {
-            const uint32_t u = s32 ? static_cast<uint32_t>(v) << 8 : static_cast<uint32_t>(v);
-            for (int k = 0; k < (s32 ? 4 : 3); ++k)
-                bytes.push_back(static_cast<unsigned char>(u >> (8 * k)));
+        pcm::Format pf;
+        pf.sample_rate = f.sample_rate;
+        pf.channels = f.channels;
+        pf.container_bits = bits == 20 ? 24 : (bits == 32 ? 32 : bits);
+        pf.valid_bits = bits; // 32: 24-bit data MSB-aligned, declared as 32 valid bits
+        pf.channel_mask = t.mapping.mask;
+        std::string comment = "thd-cli: Dolby TrueHD ";
+        comment += to_string(f.presentation);
+        comment += " presentation; channels in file order: " + labels_string(t.mapping.file_labels);
+        if (!t.mapping.mask)
+            comment += "; no speaker mask (" + t.mapping.reason + ")";
+        if (f.presentation == PresentationKind::Ch16)
+            comment += "; 16-ch channels are object/bed signals, not speaker feeds; decode UNVERIFIED";
+        if (to_stdout) {
+            t.path = "<stdout>";
+            t.file = stdout;
+        } else {
+            t.path = all ? (fs::path(outp) / (stem + "." + kind_suffix(f.presentation) + "." + format)).string()
+                         : std::string(outp);
+            t.file = std::fopen(t.path.c_str(), "wb");
         }
-        std::fwrite(bytes.data(), 1, bytes.size(), out);
-    });
-    if (out != stdout)
-        std::fclose(out);
-    if (!ok)
-        return 1;
+        if (!t.file) {
+            fatal = kExitOutputIo;
+            fatal_msg = "cannot create " + t.path;
+            return false;
+        }
+        t.sink = std::make_unique<pcm::FileSink>(t.file, !to_stdout);
+        const auto ws = t.writer.open(*t.sink, container, pf, comment);
+        if (ws != pcm::WriteStatus::Ok) {
+            fatal = kExitOutputIo;
+            fatal_msg = t.path + ": " + pcm::to_string(ws);
+            return false;
+        }
+        t.opened = true;
+        return true;
+    };
+
+    auto write_frame = [&](OutputTarget& t, const DecodedFrame& f) -> bool {
+        if (!t.opened && !open_target(t, f))
+            return false;
+        if (f.channels != t.channels) {
+            fatal = kExitPresentation;
+            fatal_msg = t.path + ": channel count changed mid-stream (" + std::to_string(t.channels) + " -> " +
+                        std::to_string(f.channels) + "); cannot be represented in one PCM file";
+            return false;
+        }
+        const int32_t* src = f.pcm.data();
+        if (t.mapping.reordered) {
+            t.reordered.resize(f.pcm.size());
+            for (unsigned i = 0; i < f.samples; ++i)
+                for (unsigned c = 0; c < f.channels; ++c)
+                    t.reordered[static_cast<std::size_t>(i) * f.channels + c] =
+                        f.pcm[static_cast<std::size_t>(i) * f.channels + t.mapping.order[c]];
+            src = t.reordered.data();
+        }
+        const auto ws = t.writer.write_frames(src, f.samples);
+        if (ws == pcm::WriteStatus::DataLoss) {
+            fatal = kExitDataLoss;
+            fatal_msg = t.path + ": " + pcm::to_string(ws) + " (requested --bits " + std::to_string(bits) + ")";
+            return false;
+        }
+        if (ws != pcm::WriteStatus::Ok) {
+            fatal = kExitOutputIo;
+            fatal_msg = t.path + ": " + pcm::to_string(ws);
+            return false;
+        }
+        t.frames += f.samples;
+        return true;
+    };
+
+    std::vector<unsigned char> buf(1 << 16);
+    bool eof = false, read_error = false;
+    while (!fatal) {
+        Status s;
+        if (all) {
+            DecodedUnit u;
+            s = dec.next_unit(u);
+            if (s == Status::Ok) {
+                for (unsigned k = 0; k < 4 && !fatal; ++k) {
+                    // Copies of smaller presentations are identical to them
+                    // and are not written separately.
+                    if (u.present[k] && !u.frames[k].copy)
+                        write_frame(targets[k], u.frames[k]);
+                }
+                continue;
+            }
+        } else {
+            DecodedFrame f;
+            s = dec.next(f);
+            if (s == Status::Ok) {
+                write_frame(targets[0], f);
+                continue;
+            }
+            if (s == Status::Unsupported) {
+                fatal = kExitPresentation;
+                fatal_msg = "requested presentation is not signalled by this stream";
+                break;
+            }
+        }
+        if (s == Status::EndOfStream)
+            break;
+        // NeedMoreData
+        if (eof)
+            break;
+        const std::size_t n = std::fread(buf.data(), 1, buf.size(), fin);
+        if (n > 0) {
+            dec.push(std::span(buf.data(), n));
+        } else {
+            read_error = std::ferror(fin) != 0;
+            eof = true;
+            dec.finish();
+        }
+    }
+    if (fin != stdin)
+        std::fclose(fin);
+    for (auto& t : targets) {
+        if (!t.opened)
+            continue;
+        const auto ws = t.writer.close();
+        if (t.file != stdout)
+            std::fclose(t.file);
+        if (ws != pcm::WriteStatus::Ok && !fatal) {
+            fatal = kExitOutputIo;
+            fatal_msg = t.path + ": " + pcm::to_string(ws);
+        }
+    }
+
+    const DecoderReport r = dec.report();
     const auto& ds = dec.stats();
-    std::fprintf(stderr, "decoded %llu frames, %llu samples, %u channels [%s]%s, concealed %llu\n", ull(ds.frames),
-                 ull(ds.samples), channels, layout.c_str(), changed ? " (CHANNEL COUNT CHANGED)" : "",
-                 ull(ds.concealed_frames));
-    return ds.concealed_frames ? 1 : 0;
+    if (read_error && !fatal) {
+        fatal = kExitInputIo;
+        fatal_msg = std::string("read error on ") + in;
+    }
+    if (r.no_stream && !fatal) {
+        fatal = kExitNoStream;
+        fatal_msg = "no Dolby TrueHD (FBA) stream found";
+    }
+
+    // --- report (stderr) ---
+    for (const auto& t : targets) {
+        if (!t.opened)
+            continue;
+        std::fprintf(stderr, "wrote %s: %s, %u ch, %llu samples, %u-bit (%u valid), mask 0x%X%s\n", t.path.c_str(),
+                     pcm::to_string(container), t.channels, ull(t.frames), bits == 20 ? 24u : bits,
+                     bits, t.mapping.mask, t.writer.promoted_to_rf64() ? " [promoted to RF64]" : "");
+        std::fprintf(stderr, "  channels (file order): %s%s\n", labels_string(t.mapping.file_labels).c_str(),
+                     t.mapping.mask ? "" : ("  [no speaker mask: " + t.mapping.reason + "]").c_str());
+    }
+    if (all) {
+        for (const auto& p : dec.presentations())
+            if (p.present && p.copy)
+                std::fprintf(stderr, "  %s presentation is a copy of the %s presentation: not written separately\n",
+                             to_string(p.kind), to_string(p.copy_of));
+        if (dec.presentations().size() == 4 && dec.presentations()[3].present)
+            std::fprintf(stderr, "  NOTE: the 16-ch presentation decode is not independently verified\n");
+    }
+    std::fprintf(stderr, "access units %llu, concealed units %llu, gap fills %llu (%llu samples), discontinuities %llu\n",
+                 ull(r.units), ull(r.concealed_units), ull(r.gap_fills), ull(r.gap_samples), ull(r.discontinuities));
+    for (std::size_t i = 0; i < ds.discontinuity_positions.size(); ++i)
+        std::fprintf(stderr, "  discontinuity before output sample %lld\n",
+                     static_cast<long long>(ds.discontinuity_positions[i]));
+    std::fprintf(stderr, "framing: %llu bytes in, %llu skipped before sync, %llu skipped after damage, %llu resyncs, "
+                         "%llu truncated tail bytes, %llu segment failures, %llu check-word failures\n",
+                 ull(r.bytes_in), ull(r.leading_bytes_skipped), ull(r.damaged_bytes_skipped), ull(r.resyncs),
+                 ull(r.truncated_tail_bytes), ull(r.segments_failed), ull(r.check_word_failures));
+    std::fprintf(stderr, "lossless_check: %llu intervals compared, %llu FAILED", ull(r.lossless_compared),
+                 ull(r.lossless_failed));
+    if (r.substreams_lossless_unverified)
+        std::fprintf(stderr, "; %u substream(s) had no complete restart interval: their output is UNVERIFIED",
+                     r.substreams_lossless_unverified);
+    std::fprintf(stderr, "\n");
+    if (fatal) {
+        std::fprintf(stderr, "ERROR: %s (exit %d)\n", fatal_msg.c_str(), fatal);
+        return fatal;
+    }
+    const DecodeOutcome o = r.outcome();
+    int code = o == DecodeOutcome::LosslessFailure ? kExitLosslessFail
+               : o == DecodeOutcome::Concealed     ? kExitConcealed
+               : o == DecodeOutcome::Warnings      ? kExitWarnings
+                                                   : kExitClean;
+    const char* verification = r.lossless_failed                       ? "lossless_check mismatch"
+                               : r.substreams_lossless_unverified == 0 ? "lossless verified"
+                               : r.lossless_compared == 0              ? "lossless UNVERIFIED"
+                                                                       : "lossless PARTLY UNVERIFIED";
+    if (require_verified && r.substreams_lossless_unverified && code < kExitLosslessFail)
+        code = kExitUnverified;
+    std::fprintf(stderr, "result: %s, %s (exit %d)\n", to_string(o), verification, code);
+    return code;
 }
 
 int cmd_scan(const char* path) {

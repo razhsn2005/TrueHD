@@ -33,22 +33,69 @@ its four bytes) must equal the header's `lossless_check`.
 
 ## Presentations and verification
 
-All substreams are reconstructed in every access unit, whichever
+All substreams are reconstructed once per access unit, whichever
 presentation is output. The lossless check of every substream that tops a
-presentation is therefore verified on every decode, and `thd-cli verify`
-reports it per substream.
+presentation is verified on every decode.
 
-`DecoderOptions::presentation` selects the output: `Best8` (largest 2/6/8-ch,
-what a legacy decoder plays), `Best` (including 16-ch), or a specific one.
-Output channels are in S1 order for that presentation (`DecodedFrame::labels`).
+- `Decoder::next()` returns frames of the presentation chosen in
+  `DecoderOptions::presentation` (`Best8`, `Best`, `Ch2/6/8/16`), or
+  `Status::Unsupported` if the stream does not signal it.
+- `Decoder::next_unit()` returns every signalled presentation of an access
+  unit from that single reconstruction (`DecodedUnit::frames[kind]`), each with
+  its own channel count, labels (Dolby's order) and flags. The CLI's
+  `--all-presentations` is built on it.
 
-## Error handling
+A lossless-check interval is the audio between two restart headers of a
+substream. It is *compared* only when the decoder saw the whole interval.
+Intervals cut by stream start, framing loss or a failed segment are
+*unverifiable*, never counted as failures. `DecoderReport` exposes
+`lossless_compared`, `lossless_failed`, `lossless_unverifiable` and
+`substreams_lossless_unverified`.
 
-A segment that fails to parse marks its substream invalid until the next
-restart header. If any substream needed by the selected presentation is
-invalid, the frame is output as silence with `concealed = true`, keeping the
-timeline intact. Framing errors resynchronise at the next CRC-valid major
-sync (see `BITSTREAM.md`).
+## Timeline
+
+Definitions (S1 §2.7): every access unit carries `input_timing`; restart
+headers carry `output_timing` (the stream-clock time of the unit's first
+sample); between restarts the output time advances by one access unit
+(40/80/160 sample periods).
+
+The decoder turns this into one continuous PCM timeline:
+
+| Situation | Detection | Output | Reported as |
+|---|---|---|---|
+| Normal access unit | — | `samples_per_au − zero_samples` samples | — |
+| Final unit with `zero_samples` | terminator in segment | trailing padding samples removed | — |
+| Undecodable unit (segment parse failure, missing restart) | parser hard issue | silence of one access unit | `DecodedFrame::concealed` |
+| Units lost to damage | bytes skipped / resync since previous unit, and next restart's `output_timing` ≠ expected | silence of the measured length, if 0 < gap ≤ `max_gap_seconds` | `DecodedFrame::gap_fill` |
+| Gap after damage that is negative or too long, or `fill_gaps = false` | as above | nothing inserted | `DecodedFrame::discontinuity` |
+| Splice / seamless branch | `output_timing` ≠ expected at a restart **without** preceding damage | nothing inserted; output continues | `DecodedFrame::discontinuity` + `discontinuity_samples` |
+
+Every frame carries `output_time` (unwrapped stream clock). WAV, W64 and RF64
+cannot represent discontinuities, so the CLI writes the continuous timeline
+above and lists each discontinuity's output sample position in its report.
+Nothing is silently dropped and no timing is invented: filled gaps are
+measured, never estimated, and are flagged.
+
+## Output files
+
+`src/pcm/pcm_writer.cpp` writes RIFF/WAVE, RF64 and Wave64 (see
+`docs/CLI.md` for the container rules). Samples are the decoder's exact
+24-bit-scale values. Writing to 16 bits or to 20 valid bits is allowed only
+when every dropped bit is zero; otherwise the writer returns `DataLoss` and
+the CLI stops (exit 7). Speaker masks are written only for channel sets
+where every channel has a distinct standard WAVE position, with the samples
+reordered into mask order; object channels of the 16-ch presentation never
+get a mask.
+
+## Error handling and outcomes
+
+A segment that fails to parse invalidates its substream until the next
+restart header; frames needing it are concealed. Framing errors resynchronise
+at the next CRC-valid major sync and invalidate the open lossless intervals.
+`DecoderReport::outcome()` classifies a decode, most severe first:
+`LosslessFailure` > `Concealed` > `Warnings` (leading junk, truncated tail,
+splices, check-word failures without audio loss) > `Clean`. The CLI maps
+these to exit codes 12, 11, 10 and 0 (`docs/CLI.md`).
 
 ## Evidence
 
@@ -56,6 +103,8 @@ sync (see `BITSTREAM.md`).
 |---|---|
 | In-band lossless_check (computed by the original encoders) | 3 623 restart intervals across 7 independent streams, all substreams that top a presentation, incl. 0x31EB matrix noise |
 | Bit-exact PCM vs FFmpeg (independent decoder) | 21 presentation decodes: 1, 2, 5.1, 6.1 and 7.1 channels; 0 mismatching samples |
+| WAV/W64/RF64 files read back by FFmpeg | 21 files (7 streams x 3 containers): PCM byte-identical to FFmpeg's own TrueHD decode; channel layouts identical (mono, stereo, 5.1(side), 6.1, 7.1) |
+| Damage handling | Corrupted independent stream: gap filled with exactly the lost length; every other sample equals the clean decode |
 | 16-ch presentation | No independent oracle: `atmos.thd` has a single restart interval and FFmpeg does not output 16-ch. Only internal consistency (16-ch LFE equals 7.1 LFE) |
 
 ## Design decisions backed by experiment
