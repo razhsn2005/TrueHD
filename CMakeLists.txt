@@ -100,8 +100,12 @@ set_target_properties(thd_decode_example PROPERTIES LINKER_LANGUAGE CXX)
 thd_executable_options(thd_decode_example)
 
 # --- CLI ---------------------------------------------------------------------
+add_library(thd_matroska STATIC src/container/matroska_demux.cpp)
+target_include_directories(thd_matroska PUBLIC src/container)
+target_link_libraries(thd_matroska PRIVATE thd_warnings)
+
 add_executable(thd-cli tools/cli/main.cpp)
-target_link_libraries(thd-cli PRIVATE thd_core thd_pcm thd_warnings)
+target_link_libraries(thd-cli PRIVATE thd_core thd_pcm thd_matroska thd_warnings)
 thd_executable_options(thd-cli)
 
 # --- Tests -------------------------------------------------------------------

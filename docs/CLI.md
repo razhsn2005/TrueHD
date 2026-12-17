@@ -11,10 +11,21 @@ thd-cli decode  <file|-> <out|-> [options]
 thd-cli decode  <file|-> <directory> --all-presentations [options]
 ```
 
-`-` reads stdin / writes stdout. Input is a Dolby TrueHD elementary stream
-(`.thd`/`.mlp`, optionally with an SMPTE timestamp header). Containers (MKV,
-M2TS) are not demultiplexed yet; extract the stream first, for example
-`ffmpeg -i in.mkv -map 0:a:0 -c copy -f truehd out.thd`.
+`-` reads binary stdin. `info` and `verify` feed parsing and reconstruction
+from a single read pass, including on pipes. With `decode ... -`, stdout
+contains only binary audio output and diagnostics go to stderr.
+All commands accept `--input-format auto|thd|mka` after the positional arguments.
+The default `auto` checks the first four bytes for the EBML signature without
+seeking. Use `thd` for elementary TrueHD (including SMPTE headers) or `mka`
+for sequential Matroska (`.mka` or `.mkv`, one Segment, Tracks before Clusters).
+M2TS still requires external extraction.
+
+Matroska selects the first enabled `A_TRUEHD` audio track. Use `--track N` to
+choose a positive decimal Matroska TrackNumber, including a disabled track.
+This is independent of FFmpeg's stream index. Elementary input with `--track`
+returns usage exit 2, including after auto-detection. Selected tracks with
+ContentEncodings are unsupported. Diagnostics go to stderr. Container errors
+return 3 for decode and 1 for the reporting commands.
 
 ## info / verify / inspect / scan
 
@@ -45,6 +56,12 @@ M2TS) are not demultiplexed yet; extract the stream first, for example
 | `--require-verified` | Exit 13 if any substream's lossless_check could not be compared. |
 
 ### Containers and channel layout
+
+Decode refuses an output path that aliases the input (including links).
+Other existing output files are overwritten when their first frame arrives.
+On error, a file may be empty, header-only or contain a partial decode.
+The CLI does not automatically delete it. If sample rate, channel count,
+labels or order change, decoding stops before writing the changed frame.
 
 - **WAV**: RIFF/WAVE. A `JUNK` chunk of the size of an RF64 `ds64` chunk is
   reserved; if the data exceeds the 4 GiB RIFF limit the file is converted
@@ -92,9 +109,9 @@ One output file is one continuous PCM timeline:
 | 0 | Clean: decoded, no damage, every comparable lossless_check passed (see the `result:` line for whether checks were comparable) |
 | 2 | Usage error |
 | 3 | Input cannot be opened or read |
-| 4 | Output cannot be created or written |
+| 4 | Output aliases input, cannot be checked, created, written, flushed or closed |
 | 5 | No Dolby TrueHD (FBA) stream found |
-| 6 | Requested presentation not in the stream, or layout changed mid-stream |
+| 6 | Requested presentation unavailable, or sample rate, channel count, labels or order changed mid-stream |
 | 7 | Samples do not fit the requested `--bits` (nothing was truncated) |
 | 10 | Warnings: audio intact, but leading junk, a truncated tail or splices |
 | 11 | Concealment: silence substituted for damaged or lost audio |

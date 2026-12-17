@@ -73,7 +73,8 @@ The decoder turns this into one continuous PCM timeline:
 |---|---|---|---|
 | Normal access unit | — | `samples_per_au − zero_samples` samples | — |
 | Final unit with `zero_samples` | terminator in segment | trailing padding samples removed | — |
-| Undecodable unit (segment parse failure, missing restart) | parser hard issue | silence of one access unit | `DecodedFrame::concealed` |
+| Undecodable required substream (segment parse failure, missing restart) | parser hard issue | silence for the affected presentation | `DecodedFrame::concealed` |
+| Short required segment | fewer rows than the nominal length after trim | keep the available prefix and silence the missing rows | `DecodedFrame::concealed` |
 | Units lost to damage | bytes skipped / resync since previous unit, and next restart's `output_timing` ≠ expected | silence of the measured length, if 0 < gap ≤ `max_gap_seconds` | `DecodedFrame::gap_fill` |
 | Gap after damage that is negative or too long, or `fill_gaps = false` | as above | nothing inserted | `DecodedFrame::discontinuity` |
 | Splice / seamless branch | `output_timing` ≠ expected at a restart **without** preceding damage | nothing inserted; output continues | `DecodedFrame::discontinuity` + `discontinuity_samples` |

@@ -153,7 +153,10 @@ THD_API const char* thd_status_string(thd_status status);
 
 THD_API void thd_decoder_options_init(thd_decoder_options* options);
 THD_API void thd_frame_init(thd_frame* frame);
+/* The original symbol initializes only the 0.5.0 prefix. */
 THD_API void thd_report_init(thd_report* report);
+THD_API void thd_report_init_sized(thd_report* report, size_t size);
+#define thd_report_init(report) thd_report_init_sized((report), sizeof(thd_report))
 
 /* options may be NULL for defaults. On success *decoder receives a handle. */
 THD_API thd_status thd_decoder_create(const thd_decoder_options* options, thd_decoder** decoder);

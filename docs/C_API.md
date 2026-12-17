@@ -49,6 +49,21 @@ thd_decoder_destroy(d);
 | `thd_decoder_channel_label(decoder, ch)` | label of channel `ch` of the latest frame (`"L"`, `"LFE"`, `"Obj3"`, …) or NULL |
 | `thd_decoder_get_report(decoder, &report)` | counters and outcome so far |
 
+### Report size
+
+The function-like macro `thd_report_init(&r)` calls
+`thd_report_init_sized(&r, sizeof(thd_report))`. You can also call
+`thd_report_init_sized(&r, sizeof r)` directly. Both require the updated DLL.
+The original symbol, including `&thd_report_init` and `(thd_report_init)(&r)`,
+initializes only the 0.5.0 prefix (168 bytes on MinGW x64). Use the sized
+function for callbacks that need the tail counters.
+
+Pass the actual writable byte count. NULL and zero are no-ops. The sized
+initializer clears exactly that many bytes and records the size if it fits
+in uint32_t and the buffer holds the field. The getter requires a readable
+size field, rejects sizes below 168 on MinGW x64, and leaves bytes beyond
+the smaller of the caller and library sizes untouched.
+
 ## Ownership and lifetime
 
 - `frame.pcm` and label strings belong to the decoder and remain valid until

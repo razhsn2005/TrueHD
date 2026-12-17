@@ -32,7 +32,12 @@ thd_status map_status(thd::Status s) noexcept {
 // Minimum struct sizes of ABI version 1 (the first one).
 constexpr std::size_t kMinOptions = sizeof(thd_decoder_options);
 constexpr std::size_t kMinFrame = sizeof(thd_frame);
-constexpr std::size_t kMinReport = offsetof(thd_report, tail_unverified_units); // 0.5.0 layout
+constexpr std::size_t kMinReport = 168; // 0.5.0, including trailing padding
+constexpr std::size_t kReportEnd = offsetof(thd_report, presentation_missing)
+                                 + sizeof(thd_report::presentation_missing);
+static_assert((kReportEnd + alignof(thd_report) - 1) / alignof(thd_report)
+              * alignof(thd_report) == kMinReport);
+static_assert(offsetof(thd_report, tail_unverified_units) == kMinReport);
 
 } // namespace
 
@@ -77,11 +82,16 @@ void thd_frame_init(thd_frame* f) {
     f->struct_size = sizeof *f;
 }
 
-void thd_report_init(thd_report* r) {
-    if (!r)
+void (thd_report_init)(thd_report* r) {
+    thd_report_init_sized(r, kMinReport);
+}
+
+void thd_report_init_sized(thd_report* r, size_t size) {
+    if (!r || !size)
         return;
-    std::memset(r, 0, sizeof *r);
-    r->struct_size = sizeof *r;
+    std::memset(r, 0, size);
+    if (size >= sizeof r->struct_size && size <= UINT32_MAX)
+        r->struct_size = static_cast<uint32_t>(size);
 }
 
 thd_status thd_decoder_create(const thd_decoder_options* o, thd_decoder** out) {

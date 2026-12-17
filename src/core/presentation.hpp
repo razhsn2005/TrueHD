@@ -56,7 +56,9 @@ struct Presentation {
 // Describe all presentations signalled by a major sync. `mono_2ch` must be
 // true when substream 0's restart header carries one channel (S1 says the
 // 2-ch presentation carries 1 or 2 channels; only the restart header tells).
-std::vector<Presentation> describe_presentations(const MajorSyncInfo& m, bool mono_2ch = false);
+// sub1_channels is the restart channel count, or zero if unknown.
+std::vector<Presentation> describe_presentations(const MajorSyncInfo& m, bool mono_2ch = false,
+                                                 unsigned sub1_channels = 0);
 
 // Channel labels of the 16-channel presentation per S1 4.4 / Tables 17-19.
 std::vector<ChannelLabel> sixteen_ch_labels(const SixteenChMeaning& m);

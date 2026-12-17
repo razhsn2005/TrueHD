@@ -159,6 +159,7 @@ private:
     std::array<mlp::SampleBuffer, kMaxSubstreams> work_{};
     std::array<mlp::SubstreamOutput, kMaxSubstreams> out_{};
     std::array<bool, kMaxSubstreams> ok_{};
+    std::array<unsigned, kMaxSubstreams> dependencies_{}; // required lower substreams
     std::array<bool, kMaxSubstreams> checked_{}; // substream tops a presentation
     std::array<unsigned, kMaxSubstreams> zero_samples_{};
     std::array<uint64_t, kMaxSubstreams> open_units_{}, open_samples_{};

@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <string>
 
+#include "cli_test.hpp"
 #include "decoder.hpp"
 #include "parser.hpp"
 #include "presentation.hpp"
@@ -38,7 +39,7 @@ std::string shell_wrap(const std::string& cmd) {
 #endif
 }
 
-bool run_capture(const std::string& cmd, std::string& out) {
+bool run_capture(const std::string& cmd, std::string& out, int expected = 0) {
     FILE* p = THD_POPEN(shell_wrap(cmd).c_str(), "r");
     if (!p)
         return false;
@@ -46,7 +47,11 @@ bool run_capture(const std::string& cmd, std::string& out) {
     char buf[512];
     while (std::fgets(buf, sizeof buf, p))
         out += buf;
-    return THD_PCLOSE(p) == 0;
+    const bool ok = !std::ferror(p);
+    const int code = THD_PCLOSE(p);
+    if (code != expected)
+        std::fprintf(stderr, "exit %d (expected %d): %s\n%s", code, expected, cmd.c_str(), out.c_str());
+    return ok && code == expected;
 }
 
 std::string ffprobe() {
@@ -55,7 +60,7 @@ std::string ffprobe() {
 }
 } // namespace
 
-TEST_CASE("ffmpeg_diff", "access_unit_count_matches_ffprobe") {
+TEST_CASE("ffprobe_diff", "access_unit_count_matches_ffprobe") {
     std::string ver;
     if (!run_capture(ffprobe() + " -hide_banner -version", ver))
         SKIP("ffprobe not available (set THD_FFPROBE)");
@@ -63,8 +68,9 @@ TEST_CASE("ffmpeg_diff", "access_unit_count_matches_ffprobe") {
     for (const auto& v : thdtest::kTrueHdVectors) {
         const std::string path = thdtest::vector_path(v.file);
         std::vector<unsigned char> data;
-        if (!thdtest::read_file(path, data))
-            continue;
+        if (!std::filesystem::exists(path))
+            SKIP("required vector missing");
+        REQUIRE(thdtest::read_file(path, data) && !data.empty());
         std::string out;
         const std::string cmd = ffprobe() + " -v error -f truehd -select_streams a:0 -count_packets "
                                 "-show_entries stream=nb_read_packets -of csv=p=0 \"" + path + "\"";
@@ -83,11 +89,10 @@ TEST_CASE("ffmpeg_diff", "access_unit_count_matches_ffprobe") {
         CHECK_EQ(ours, ff_packets);
         ++compared;
     }
-    if (!compared)
-        SKIP("no vectors present");
+    CHECK_EQ(compared, 4);
 }
 
-TEST_CASE("ffmpeg_diff", "default_channel_count_matches_ffprobe") {
+TEST_CASE("ffprobe_diff", "default_channel_count_matches_ffprobe") {
     // FFmpeg outputs the largest presentation it supports (up to 8 channels).
     std::string ver;
     if (!run_capture(ffprobe() + " -hide_banner -version", ver))
@@ -96,8 +101,9 @@ TEST_CASE("ffmpeg_diff", "default_channel_count_matches_ffprobe") {
     for (const auto& v : thdtest::kTrueHdVectors) {
         const std::string path = thdtest::vector_path(v.file);
         std::vector<unsigned char> data;
-        if (!thdtest::read_file(path, data))
-            continue;
+        if (!std::filesystem::exists(path))
+            SKIP("required vector missing");
+        REQUIRE(thdtest::read_file(path, data) && !data.empty());
         std::string out;
         REQUIRE(run_capture(ffprobe() + " -v error -f truehd -select_streams a:0 -show_entries stream=channels "
                             "-of csv=p=0 \"" + path + "\"", out));
@@ -117,8 +123,7 @@ TEST_CASE("ffmpeg_diff", "default_channel_count_matches_ffprobe") {
         CHECK_EQ(ours, ff);
         ++compared;
     }
-    if (!compared)
-        SKIP("no vectors present");
+    CHECK_EQ(compared, 4);
 }
 
 namespace {
@@ -160,7 +165,8 @@ bool read_pipe_binary(const std::string& cmd, std::vector<unsigned char>& out) {
     std::size_t n;
     while ((n = std::fread(buf, 1, sizeof buf, p)) > 0)
         out.insert(out.end(), buf, buf + n);
-    return THD_PCLOSE(p) == 0;
+    const bool ok = !std::ferror(p);
+    return THD_PCLOSE(p) == 0 && ok;
 }
 
 std::string ffmpeg() {
@@ -177,8 +183,9 @@ TEST_CASE("ffmpeg_diff", "pcm_bit_exact_for_every_presentation") {
     thdtest::for_each_vector([&](const thdtest::VectorInfo& v) {
         const std::string path = thdtest::vector_path(v.file);
         std::vector<unsigned char> data;
-        if (!thdtest::read_file(path, data))
-            return;
+        if (!std::filesystem::exists(path))
+            SKIP("required vector missing");
+        REQUIRE(thdtest::read_file(path, data) && !data.empty());
         struct Case { thd::PresentationChoice pc; const char* downmix; };
         const Case cases[] = {{thd::PresentationChoice::Best8, nullptr},
                               {thd::PresentationChoice::Ch6, "5.1(side)"},
@@ -191,25 +198,22 @@ TEST_CASE("ffmpeg_diff", "pcm_bit_exact_for_every_presentation") {
             std::vector<int32_t> ours;
             unsigned ch = 0;
             std::vector<thd::ChannelLabel> labels;
-            while (dec.next(fr) == thd::Status::Ok) {
+            thd::Status status;
+            while ((status = dec.next(fr)) == thd::Status::Ok) {
                 if (!ch) { ch = fr.channels; labels = fr.labels; }
+                REQUIRE(fr.channels == ch && fr.labels == labels && fr.sample_rate == v.sample_rate);
+                REQUIRE(fr.pcm.size() == static_cast<std::size_t>(fr.samples) * ch);
                 ours.insert(ours.end(), fr.pcm.begin(), fr.pcm.end());
             }
-            if (!ch)
-                continue; // presentation not present
+            REQUIRE(status == thd::Status::EndOfStream);
+            REQUIRE(ch && labels.size() == ch && !ours.empty());
             std::string cmd = ffmpeg() + " -v error -f truehd ";
             if (c.downmix)
                 cmd += std::string("-downmix \"") + c.downmix + "\" ";
             cmd += "-i \"" + path + "\" -f s32le -";
             std::vector<unsigned char> ff;
             REQUIRE(read_pipe_binary(cmd, ff));
-            const std::size_t ff_values = ff.size() / 4;
-            if (ff_values != ours.size()) {
-                // FFmpeg chose a different presentation for this request.
-                std::printf("  %-28s %-9s skipped: ffmpeg produced %zu values, ours %zu\n", v.file,
-                            c.downmix ? c.downmix : "default", ff_values, ours.size());
-                continue;
-            }
+            REQUIRE(ff.size() == ours.size() * 4);
             // Our channel c goes to FFmpeg position = rank of its mask bit.
             std::vector<unsigned> pos(ch);
             for (unsigned a = 0; a < ch; ++a) {
@@ -245,11 +249,10 @@ TEST_CASE("ffmpeg_diff", "pcm_bit_exact_for_every_presentation") {
             ++compared;
         }
     });
-    if (!compared)
-        SKIP("no vectors present");
+    CHECK_EQ(compared, 21);
 }
 
-TEST_CASE("ffmpeg_diff", "wav_w64_rf64_files_read_back_bit_exact") {
+TEST_CASE("ffmpeg_containers", "wav_w64_rf64_files_read_back_bit_exact") {
     // thd-cli writes each container; FFmpeg reads the file back. The PCM
     // must equal FFmpeg's own TrueHD decode byte for byte, which checks the
     // container structure, sample serialisation, channel reordering and the
@@ -257,29 +260,35 @@ TEST_CASE("ffmpeg_diff", "wav_w64_rf64_files_read_back_bit_exact") {
     std::string ver;
     if (!run_capture(ffmpeg() + " -hide_banner -version", ver))
         SKIP("ffmpeg not available (set THD_FFMPEG)");
+    if (!run_capture(ffprobe() + " -hide_banner -version", ver))
+        SKIP("ffprobe not available (set THD_FFPROBE)");
+    thdtest::ScratchDir scratch;
+    REQUIRE(!scratch.path.empty());
     int compared = 0;
     thdtest::for_each_vector([&](const thdtest::VectorInfo& v) {
         const std::string path = thdtest::vector_path(v.file);
-        std::vector<unsigned char> probe;
-        if (!thdtest::read_file(path, probe))
-            return;
+        if (!std::filesystem::exists(path))
+            SKIP("required vector missing");
         std::vector<unsigned char> ref;
         REQUIRE(read_pipe_binary(ffmpeg() + " -v error -f truehd -i \"" + path + "\" -f s32le -", ref));
         std::string ref_layout;
-        run_capture(ffprobe() + " -v error -f truehd -show_entries stream=channel_layout -of csv=p=0 \"" + path + "\"",
-                    ref_layout);
+        REQUIRE(!ref.empty());
+        REQUIRE(run_capture(ffprobe() + " -v error -f truehd -show_entries stream=channel_layout -of csv=p=0 \"" +
+                            path + "\"", ref_layout));
+        REQUIRE(!ref_layout.empty());
         for (const char* ext : {"wav", "w64", "rf64"}) {
             std::string base = v.file;
             for (auto& c : base)
                 if (c == '/' || c == '\\') c = '_';
-            const std::string out = std::string(THD_TEST_TMP) + "/" + base + "." + ext;
+            const std::string out = (scratch.path / (base + "." + ext)).string();
             std::string log;
             const std::string cmd = std::string("\"") + THD_CLI_PATH + "\" decode \"" + path + "\" \"" + out + "\" 2>&1";
-            run_capture(cmd, log); // exit status 10 is expected for vectors with junk/truncation
+            REQUIRE(run_capture(cmd, log, thdtest::decode_exit(v.file)));
             std::vector<unsigned char> back;
             REQUIRE(read_pipe_binary(ffmpeg() + " -v error -i \"" + out + "\" -f s32le -", back));
             std::string layout;
-            run_capture(ffprobe() + " -v error -show_entries stream=channel_layout -of csv=p=0 \"" + out + "\"", layout);
+            REQUIRE(run_capture(ffprobe() + " -v error -show_entries stream=channel_layout -of csv=p=0 \"" +
+                                out + "\"", layout));
             const bool same = back == ref;
             std::printf("  %-28s %-4s %zu bytes PCM %s, layout %s", v.file, ext, back.size(),
                         same ? "identical" : "DIFFERENT", layout.c_str());
@@ -288,6 +297,5 @@ TEST_CASE("ffmpeg_diff", "wav_w64_rf64_files_read_back_bit_exact") {
             ++compared;
         }
     });
-    if (!compared)
-        SKIP("no vectors present");
+    CHECK_EQ(compared, 21);
 }

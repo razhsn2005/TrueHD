@@ -4,6 +4,8 @@
 //   verify   all structural checks; exit status 0 only if everything passes
 //   inspect  per access unit / substream / block listing (--detailed for blocks)
 // decode, encode and render are added on later days.
+#include <charconv>
+#include "matroska_demux.hpp"
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
@@ -14,6 +16,16 @@
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 #include "decoder.hpp"
 #include "pcm_writer.hpp"
@@ -34,6 +46,7 @@ int usage() {
                  "  thd-cli decode  <file|-> <out|-> [options]\n"
                  "  thd-cli decode  <file|-> <directory> --all-presentations [options]\n"
                  "\n"
+                 "all commands: --input-format auto|thd|mka  --track <Matroska TrackNumber>\n"
                  "decode options:\n"
                  "  --presentation best8|best|2|6|8|16  (default best8: largest 2/6/8-ch)\n"
                  "  --all-presentations   write <dir>/<stem>.<2ch|6ch|8ch|16ch>.<ext>, one pass\n"
@@ -64,26 +77,104 @@ std::FILE* open_input(const char* path) {
 
 unsigned long long ull(uint64_t v) { return static_cast<unsigned long long>(v); }
 
-// Drive a StreamParser over a file, invoking fn for each access unit.
+// Return one elementary chunk, or zero at EOF/error. The first read is
+// replayed through the same path as every subsequent read, including on pipes.
+struct Input {
+    std::string format = "auto";
+    uint64_t track = 0;
+    int error = 0;
+    bool first = true, logged = false;
+    matroska::Demux demux;
+    std::array<unsigned char, 65536> raw;
+
+    std::size_t read(std::FILE* file, std::vector<unsigned char>& bytes) {
+        bytes.clear();
+        for (;;) {
+            const auto n = std::fread(raw.data(), 1, first ? 4 : raw.size(), file);
+            if (std::ferror(file)) {
+                std::perror("input");
+                error = 3;
+                return 0;
+            }
+            if (first) {
+                first = false;
+                if (format == "auto")
+                    format = n == 4 && !std::memcmp(raw.data(), "\x1a\x45\xdf\xa3", 4) ? "mka" : "thd";
+                if (format == "thd" && track) {
+                    std::fprintf(stderr, "--track requires Matroska input\n");
+                    error = 2;
+                    return 0;
+                }
+                demux = matroska::Demux(track);
+            }
+            if (format == "thd") {
+                bytes.assign(raw.begin(), raw.begin() + n);
+                return n;
+            }
+            if (!(n ? demux.push(std::span(raw.data(), n), bytes) : demux.finish())) {
+                std::fprintf(stderr, "Matroska: %s\n", demux.error().c_str());
+                error = 3;
+                return 0;
+            }
+            const auto& t = demux.selected();
+            if (t.number && !logged) {
+                logged = true;
+                std::fprintf(stderr, "Matroska A_TRUEHD TrackNumber=%llu Hz=%g channels=%llu bits=%llu%s\n",
+                             ull(t.number), t.rate, ull(t.channels), ull(t.depth),
+                             t.codec_private ? " (CodecPrivate ignored)" : "");
+            }
+            if (!bytes.empty() || !n)
+                return bytes.size();
+        }
+    }
+};
+
+// Feed both consumers before reading the next chunk, including on non-seekable stdin.
 template <class Fn>
-bool run_parser(const char* path, StreamParser& p, Fn&& fn) {
+bool run_parser(Input& input, const char* path, StreamParser& p, Fn&& fn, Decoder* dec = nullptr) {
     std::FILE* f = open_input(path);
     if (!f)
         return false;
-    std::vector<unsigned char> buf(1 << 16);
+    std::vector<unsigned char> buf;
     ParsedAccessUnit pu;
-    std::size_t n;
-    while ((n = std::fread(buf.data(), 1, buf.size(), f)) > 0) {
-        p.push(std::span(buf.data(), n));
-        while (p.next(pu) == Status::Ok)
+    DecodedFrame frame;
+    bool ok = true;
+    for (;;) {
+        const std::size_t n = input.read(f, buf);
+        if (input.error) {
+            ok = false;
+            break;
+        }
+        if (n) {
+            p.push(std::span(buf.data(), n));
+            if (dec)
+                dec->push(std::span(buf.data(), n));
+        } else {
+            p.finish();
+            if (dec)
+                dec->finish();
+        }
+        const Status expected = n ? Status::NeedMoreData : Status::EndOfStream;
+        Status s;
+        while ((s = p.next(pu)) == Status::Ok)
             fn(pu);
+        if (s == expected && dec)
+            while ((s = dec->next(frame)) == Status::Ok) {}
+        if (s != expected) {
+            std::fprintf(stderr, "%s: unexpected drain status: %s\n", path, to_string(s));
+            ok = false;
+            break;
+        }
+        if (!n)
+            break;
     }
-    p.finish();
-    while (p.next(pu) == Status::Ok)
-        fn(pu);
     if (f != stdin)
         std::fclose(f);
-    return true;
+    if (ok && dec && p.stats().units && (!dec->stats().frames || !dec->stats().samples)) {
+        std::fprintf(stderr, "%s: no audio decoded\n", path);
+        return false;
+    }
+    return ok;
 }
 
 std::string join_labels(const std::vector<ChannelLabel>& v) {
@@ -151,27 +242,6 @@ void print_integrity(const ParseStats& s, const SplitterStats& fs) {
                         mlp::to_string(static_cast<mlp::Issue>(i)), ull(s.issue_counts[i]));
 }
 
-template <class Fn>
-bool run_decoder(const char* path, Decoder& d, Fn&& fn) {
-    std::FILE* f = open_input(path);
-    if (!f)
-        return false;
-    std::vector<unsigned char> buf(1 << 16);
-    DecodedFrame fr;
-    std::size_t n;
-    while ((n = std::fread(buf.data(), 1, buf.size(), f)) > 0) {
-        d.push(std::span(buf.data(), n));
-        while (d.next(fr) == Status::Ok)
-            fn(fr);
-    }
-    d.finish();
-    while (d.next(fr) == Status::Ok)
-        fn(fr);
-    if (f != stdin)
-        std::fclose(f);
-    return true;
-}
-
 unsigned bits_needed(uint32_t magnitude_or) {
     unsigned b = 0;
     while (b < 32 && (magnitude_or >> b))
@@ -188,11 +258,12 @@ unsigned unused_lsbs(uint32_t bits_or) {
     return z;
 }
 
-int cmd_info(const char* path) {
+int cmd_info(Input& input, const char* path) {
     StreamParser p;
     Summary sum;
-    if (!run_parser(path, p, [&](const ParsedAccessUnit& pu) { collect(sum, pu); }))
-        return 1;
+    Decoder dec;
+    if (!run_parser(input, path, p, [&](const ParsedAccessUnit& pu) { collect(sum, pu); }, &dec))
+        return input.error == 2 ? 2 : 1;
     const MajorSyncInfo* m = p.first_major();
     if (!m) {
         std::printf("No Dolby TrueHD (FBA) major sync found.\n");
@@ -225,7 +296,7 @@ int cmd_info(const char* path) {
     std::printf("Flags:              0x%04X%s\n", m->flags, m->constant_fifo_delay() ? " (constant FIFO delay)" : "");
 
     std::printf("Presentations:\n");
-    const auto pres = describe_presentations(*m, p.first_substream0_mono());
+    const auto pres = describe_presentations(*m, p.first_substream0_mono(), sum.channels[1]);
     for (const auto& pr : pres) {
         if (!pr.present && !(pr.kind == PresentationKind::Ch16 && (m->substream_info & 0x80)))
             continue;
@@ -278,8 +349,6 @@ int cmd_info(const char* path) {
                     t.max_rate_bits_per_sample, t.max_rate_bits_per_sample * fs / 1000.0,
                     m->peak_data_rate / 16.0 * fs / 1000.0);
     }
-    Decoder dec;
-    run_decoder(path, dec, [](const DecodedFrame&) {});
     const auto& ds = dec.stats();
     std::printf("Reconstruction:\n");
     for (unsigned i = 0; i < m->substreams; ++i) {
@@ -298,11 +367,12 @@ int cmd_info(const char* path) {
     return 0;
 }
 
-int cmd_verify(const char* path) {
+int cmd_verify(Input& input, const char* path) {
     StreamParser p;
     Summary sum;
-    if (!run_parser(path, p, [&](const ParsedAccessUnit& pu) { collect(sum, pu); }))
-        return 1;
+    Decoder dec;
+    if (!run_parser(input, path, p, [&](const ParsedAccessUnit& pu) { collect(sum, pu); }, &dec))
+        return input.error == 2 ? 2 : 1;
     const ParseStats& s = p.stats();
     const auto& fs = p.framing_stats();
     const TimingStats& t = s.timing;
@@ -348,7 +418,7 @@ int cmd_verify(const char* path) {
     check(t.rate_over_limit == 0, "peak rate <= 18 Mbit/s (S1 2.7)");
     info(t.rate_over_declared == 0, "peak rate <= declared peak_data_rate",
          std::to_string(t.rate_over_declared) + " units over");
-    const auto pres = describe_presentations(*m, p.first_substream0_mono());
+    const auto pres = describe_presentations(*m, p.first_substream0_mono(), sum.channels[1]);
     for (const auto& pr : pres) {
         if (!pr.present && pr.kind != PresentationKind::Ch16)
             continue;
@@ -369,9 +439,6 @@ int cmd_verify(const char* path) {
     }
     // Audio reconstruction: every substream, every access unit; the
     // lossless_check in each restart header covers the preceding interval.
-    Decoder dec;
-    if (!run_decoder(path, dec, [](const DecodedFrame&) {}))
-        return 1;
     const auto& ds = dec.stats();
     for (unsigned i = 0; i < m->substreams; ++i) {
         const auto& ls = ds.lossless[i];
@@ -405,9 +472,9 @@ int cmd_verify(const char* path) {
     return failures ? 1 : 0;
 }
 
-int cmd_inspect(const char* path, bool detailed) {
+int cmd_inspect(Input& input, const char* path, bool detailed) {
     StreamParser p;
-    const bool ok = run_parser(path, p, [&](const ParsedAccessUnit& pu) {
+    const bool ok = run_parser(input, path, p, [&](const ParsedAccessUnit& pu) {
         const auto& i = pu.au.info;
         std::printf("AU %llu @%llu len=%zu in=%llu out=%s%lld %s", ull(pu.au.index), ull(pu.au.stream_offset),
                     i.length_bytes, ull(pu.input_time), pu.output_time_known ? "" : "?",
@@ -476,7 +543,7 @@ int cmd_inspect(const char* path, bool detailed) {
         }
     });
     if (!ok)
-        return 1;
+        return input.error == 2 ? 2 : 1;
     print_integrity(p.stats(), p.framing_stats());
     return 0;
 }
@@ -499,6 +566,56 @@ enum ExitCode : int {
     kExitUnverified = 13,    // --require-verified: some substream had no comparable lossless_check
 };
 
+// Check names before opening, including relative paths and links. Fail closed on
+// lookup errors. A pipe has no name to compare, but stdin can also be a disk file.
+bool safe_output_path(const char* in, const std::filesystem::path& out) {
+    namespace fs = std::filesystem;
+    if (std::strcmp(in, "-") == 0)
+        return true;
+    std::error_code ec;
+    const auto src = fs::weakly_canonical(in, ec);
+    if (ec)
+        return false;
+    const auto dst = fs::weakly_canonical(out, ec);
+    if (ec || src == dst)
+        return false;
+#ifdef _WIN32
+    if (_wcsicmp(src.c_str(), dst.c_str()) == 0)
+        return false;
+#endif
+    if (!fs::exists(out, ec))
+        return !ec;
+    return !fs::equivalent(in, out, ec) && !ec;
+}
+
+std::FILE* open_output(std::FILE* input, const char* path) {
+#ifdef _WIN32
+    // Recheck actual file identities before truncating, even for redirected
+    // stdin or a path replaced since the filesystem check.
+    std::FILE* out = std::fopen(path, "r+b");
+    if (!out)
+        return std::fopen(path, "wbx"); // exclusive creation only
+    const auto source = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(input)));
+    const auto dest = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(out)));
+    BY_HANDLE_FILE_INFORMATION a{}, b{};
+    if (GetFileType(source) == FILE_TYPE_DISK &&
+        (!GetFileInformationByHandle(source, &a) || !GetFileInformationByHandle(dest, &b) ||
+         (a.dwVolumeSerialNumber == b.dwVolumeSerialNumber && a.nFileIndexHigh == b.nFileIndexHigh &&
+          a.nFileIndexLow == b.nFileIndexLow))) {
+        std::fclose(out);
+        return nullptr;
+    }
+    if (_chsize_s(_fileno(out), 0) != 0) {
+        std::fclose(out);
+        return nullptr;
+    }
+    return out;
+#else
+    (void)input;
+    return std::fopen(path, "wb");
+#endif
+}
+
 struct OutputTarget {
     std::string path;
     std::FILE* file = nullptr;
@@ -506,6 +623,8 @@ struct OutputTarget {
     pcm::PcmWriter writer;
     pcm::ChannelMapping mapping;
     unsigned channels = 0;
+    unsigned sample_rate = 0;
+    std::vector<ChannelLabel> labels;
     bool opened = false;
     uint64_t frames = 0;
     std::vector<int32_t> reordered;
@@ -528,7 +647,7 @@ std::string labels_string(const std::vector<ChannelLabel>& v) {
     return s;
 }
 
-int cmd_decode(const char* in, const char* outp, int argc, char** argv) {
+int cmd_decode(Input& input, const char* in, const char* outp, int argc, char** argv) {
     DecoderOptions opt;
     bool all = false, keep_order = false, require_verified = false;
     unsigned bits = 24;
@@ -605,6 +724,8 @@ int cmd_decode(const char* in, const char* outp, int argc, char** argv) {
 
     auto open_target = [&](OutputTarget& t, const DecodedFrame& f) -> bool {
         t.channels = f.channels;
+        t.sample_rate = f.sample_rate;
+        t.labels = f.labels;
         t.mapping = container == pcm::Container::Raw ? pcm::map_channels(f.labels, true)
                                                      : pcm::map_channels(f.labels, keep_order);
         if (container == pcm::Container::Raw) { // raw keeps decoder order, no mask
@@ -632,7 +753,12 @@ int cmd_decode(const char* in, const char* outp, int argc, char** argv) {
         } else {
             t.path = all ? (fs::path(outp) / (stem + "." + kind_suffix(f.presentation) + "." + format)).string()
                          : std::string(outp);
-            t.file = std::fopen(t.path.c_str(), "wb");
+            if (!safe_output_path(in, t.path)) {
+                fatal = kExitOutputIo;
+                fatal_msg = "output aliases input or cannot be checked: " + t.path;
+                return false;
+            }
+            t.file = open_output(fin, t.path.c_str());
         }
         if (!t.file) {
             fatal = kExitOutputIo;
@@ -653,10 +779,9 @@ int cmd_decode(const char* in, const char* outp, int argc, char** argv) {
     auto write_frame = [&](OutputTarget& t, const DecodedFrame& f) -> bool {
         if (!t.opened && !open_target(t, f))
             return false;
-        if (f.channels != t.channels) {
+        if (f.channels != t.channels || f.sample_rate != t.sample_rate || f.labels != t.labels) {
             fatal = kExitPresentation;
-            fatal_msg = t.path + ": channel count changed mid-stream (" + std::to_string(t.channels) + " -> " +
-                        std::to_string(f.channels) + "); cannot be represented in one PCM file";
+            fatal_msg = t.path + ": sample rate or channel layout changed mid-stream";
             return false;
         }
         const int32_t* src = f.pcm.data();
@@ -683,8 +808,8 @@ int cmd_decode(const char* in, const char* outp, int argc, char** argv) {
         return true;
     };
 
-    std::vector<unsigned char> buf(1 << 16);
-    bool eof = false, read_error = false;
+    std::vector<unsigned char> buf;
+    bool eof = false;
     while (!fatal) {
         Status s;
         if (all) {
@@ -714,14 +839,20 @@ int cmd_decode(const char* in, const char* outp, int argc, char** argv) {
         }
         if (s == Status::EndOfStream)
             break;
-        // NeedMoreData
-        if (eof)
+        if (s != Status::NeedMoreData || eof) {
+            fatal = kExitInputIo;
+            fatal_msg = std::string("unexpected decoder status: ") + to_string(s);
             break;
-        const std::size_t n = std::fread(buf.data(), 1, buf.size(), fin);
+        }
+        const std::size_t n = input.read(fin, buf);
+        if (input.error) {
+            fatal = input.error;
+            fatal_msg = "input rejected";
+            break;
+        }
         if (n > 0) {
             dec.push(std::span(buf.data(), n));
         } else {
-            read_error = std::ferror(fin) != 0;
             eof = true;
             dec.finish();
         }
@@ -729,23 +860,19 @@ int cmd_decode(const char* in, const char* outp, int argc, char** argv) {
     if (fin != stdin)
         std::fclose(fin);
     for (auto& t : targets) {
-        if (!t.opened)
+        if (!t.file)
             continue;
-        const auto ws = t.writer.close();
-        if (t.file != stdout)
-            std::fclose(t.file);
-        if (ws != pcm::WriteStatus::Ok && !fatal) {
+        const auto ws = t.opened ? t.writer.close() : pcm::WriteStatus::Ok;
+        const bool flush_error = std::fflush(t.file) != 0;
+        const bool close_error = t.file != stdout && std::fclose(t.file) != 0;
+        if (ws != pcm::WriteStatus::Ok || flush_error || close_error) {
             fatal = kExitOutputIo;
-            fatal_msg = t.path + ": " + pcm::to_string(ws);
+            fatal_msg = t.path + ": output finalization failed";
         }
     }
 
     const DecoderReport r = dec.report();
     const auto& ds = dec.stats();
-    if (read_error && !fatal) {
-        fatal = kExitInputIo;
-        fatal_msg = std::string("read error on ") + in;
-    }
     if (r.no_stream && !fatal) {
         fatal = kExitNoStream;
         fatal_msg = "no Dolby TrueHD (FBA) stream found";
@@ -813,13 +940,13 @@ int cmd_decode(const char* in, const char* outp, int argc, char** argv) {
     return code;
 }
 
-int cmd_scan(const char* path) {
+int cmd_scan(Input& input, const char* path) {
     std::FILE* f = open_input(path);
     if (!f)
         return 1;
     AccessUnitSplitter sp;
     AccessUnit u;
-    std::vector<unsigned char> buf(1 << 16);
+    std::vector<unsigned char> buf;
     auto drain = [&] {
         while (sp.next(u) == Status::Ok) {
             const auto& i = u.info;
@@ -834,9 +961,14 @@ int cmd_scan(const char* path) {
         }
     };
     std::size_t n;
-    while ((n = std::fread(buf.data(), 1, buf.size(), f)) > 0) {
+    while ((n = input.read(f, buf)) > 0) {
         sp.push(std::span(buf.data(), n));
         drain();
+    }
+    if (input.error) {
+        if (f != stdin)
+            std::fclose(f);
+        return input.error == 2 ? 2 : 1;
     }
     sp.finish();
     drain();
@@ -856,10 +988,47 @@ int main(int argc, char** argv) {
     if (argc < 3)
         return usage();
     const std::string cmd = argv[1];
-    if (cmd == "info") return cmd_info(argv[2]);
-    if (cmd == "verify") return cmd_verify(argv[2]);
-    if (cmd == "inspect") return cmd_inspect(argv[2], argc > 3 && std::strcmp(argv[3], "--detailed") == 0);
-    if (cmd == "scan") return cmd_scan(argv[2]);
-    if (cmd == "decode" && argc >= 4) return cmd_decode(argv[2], argv[3], argc - 4, argv + 4);
+#ifdef _WIN32
+    if (std::strcmp(argv[2], "-") == 0 && _setmode(_fileno(stdin), _O_BINARY) == -1) {
+        std::perror("stdin");
+        return cmd == "decode" ? kExitInputIo : 1;
+    }
+    if (cmd == "decode" && argc >= 4 && std::strcmp(argv[3], "-") == 0 &&
+        _setmode(_fileno(stdout), _O_BINARY) == -1) {
+        std::perror("stdout");
+        return kExitOutputIo;
+    }
+#endif
+    Input input;
+    int keep = cmd == "decode" ? 4 : 3;
+    if (argc < keep)
+        return usage();
+    for (int i = keep; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--input-format") {
+            if (++i == argc)
+                return usage();
+            input.format = argv[i];
+            if (input.format != "auto" && input.format != "thd" && input.format != "mka")
+                return usage();
+        } else if (arg == "--track") {
+            if (++i == argc)
+                return usage();
+            const auto end = argv[i] + std::strlen(argv[i]);
+            const auto result = std::from_chars(argv[i], end, input.track);
+            if (result.ec != std::errc{} || result.ptr != end || !input.track)
+                return usage();
+        } else {
+            argv[keep++] = argv[i];
+        }
+    }
+    argc = keep;
+    if (input.track && input.format == "thd")
+        return usage();
+    if (cmd == "info") return cmd_info(input, argv[2]);
+    if (cmd == "verify") return cmd_verify(input, argv[2]);
+    if (cmd == "inspect") return cmd_inspect(input, argv[2], argc > 3 && std::strcmp(argv[3], "--detailed") == 0);
+    if (cmd == "scan") return cmd_scan(input, argv[2]);
+    if (cmd == "decode" && argc >= 4) return cmd_decode(input, argv[2], argv[3], argc - 4, argv + 4);
     return usage();
 }

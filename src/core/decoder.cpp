@@ -29,15 +29,29 @@ Decoder::Decoder(DecoderOptions opt) : opt_(opt) {
     parser_.set_observer(this);
 }
 
+static unsigned lower_mask(const Presentation& p) {
+    // Without a mask, conservatively require all lower substreams.
+    const unsigned lower = (1u << p.top_substream) - 1;
+    return p.substream_mask ? p.substream_mask & lower : lower;
+}
+
 void Decoder::select_presentation(const MajorSyncInfo& m) {
     const bool mono = m.substreams > 0 && parser_.substream(0).restart_seen &&
                       parser_.substream(0).rh.max_matrix_chan == 0;
-    pres_ = describe_presentations(m, mono);
+    const auto& sub1 = parser_.substream(1);
+    pres_ = describe_presentations(m, mono, m.substreams > 1 && sub1.restart_seen ? sub1.rh.channels() : 0);
     sample_rate_ = sampling_rate_hz(m.format_info.audio_sampling_frequency);
     checked_.fill(false);
-    for (const auto& p : pres_)
-        if (p.present && p.legal)
-            checked_[p.top_substream] = true;
+    dependencies_.fill(0);
+    for (const auto& p : pres_) {
+        if (!p.present || !p.legal)
+            continue;
+        const unsigned top = p.top_substream;
+        // A copy must not add dependencies to its source presentation.
+        if (!p.copy || !checked_[top])
+            dependencies_[top] = lower_mask(p);
+        checked_[top] = true;
+    }
 
     int want = -1;
     auto avail = [&](int k) {
@@ -89,14 +103,33 @@ void Decoder::on_block(mlp::SubstreamState& st, mlp::SampleBuffer& buf, const ml
     mlp::output_block(st, work_[j], blockpos, blocksize, out_[j]);
 }
 
-void Decoder::on_substream(unsigned index, mlp::SubstreamState&, mlp::SampleBuffer&, mlp::BypassBuffer&,
+void Decoder::on_substream(unsigned index, mlp::SubstreamState& st, mlp::SampleBuffer&, mlp::BypassBuffer&,
                            const mlp::SegmentInfo& info) {
     cur_ss_ = index + 1;
     if (index >= kMaxSubstreams)
         return;
     ok_[index] = info.parsed;
-    out_[index].samples = info.samples;
     zero_samples_[index] = info.zero_samples_indicated ? info.zero_samples : 0;
+    // Lower streams finish first, so their usable rows and validity already
+    // account for transitive dependencies. Invalidate only the open interval.
+    auto& output = out_[index];
+    output.samples = info.samples;
+    for (unsigned j = 0; j < index; ++j) {
+        if (!(dependencies_[index] & (1u << j)))
+            continue;
+        ok_[index] = ok_[index] && ok_[j];
+        output.samples = std::min(output.samples, out_[j].samples);
+        if (!parser_.substream(j).lossless_valid)
+            st.lossless_valid = false;
+    }
+    const unsigned expected = spau_ - std::min(spau_, zero_samples_[index]);
+    if (!ok_[index] || output.samples < expected) {
+        st.lossless_valid = false;
+        if (!ok_[index])
+            output.samples = 0;
+        for (unsigned i = output.samples; i < expected; ++i)
+            output.pcm[i].fill(0);
+    }
 
     if (info.has_restart) {
         // A restart header closes the open lossless interval (compared or not).
@@ -127,10 +160,16 @@ void Decoder::build_frame(unsigned k, const ParsedAccessUnit& pu, DecodedFrame& 
     f.sample_rate = sample_rate_;
     f.output_time = pu.output_time;
     f.output_time_known = pu.output_time_known;
-    bool good = true;
-    for (unsigned j = 0; j <= p.top_substream; ++j)
-        good = good && ok_[j];
     const auto& o = out_[p.top_substream];
+    bool good = ok_[p.top_substream];
+    unsigned available = o.samples;
+    const unsigned extra = lower_mask(p) & ~dependencies_[p.top_substream];
+    for (unsigned j = 0; j < p.top_substream; ++j) {
+        if (extra & (1u << j)) {
+            good = good && ok_[j];
+            available = std::min(available, out_[j].samples);
+        }
+    }
     unsigned channels = good ? o.channels : last_channels_[k];
     if (channels == 0)
         channels = static_cast<unsigned>(p.channels.size()); // nothing decoded yet: signalled count
@@ -139,7 +178,9 @@ void Decoder::build_frame(unsigned k, const ParsedAccessUnit& pu, DecodedFrame& 
     f.samples = pu.samples - zs;
     f.pcm.assign(static_cast<std::size_t>(f.samples) * channels, 0);
     if (good) {
-        for (unsigned i = 0; i < f.samples; ++i)
+        available = std::min(f.samples, available);
+        f.concealed = available < f.samples;
+        for (unsigned i = 0; i < available; ++i)
             for (unsigned c = 0; c < channels; ++c)
                 f.pcm[static_cast<std::size_t>(i) * channels + c] = o.pcm[i][c];
         last_channels_[k] = channels;

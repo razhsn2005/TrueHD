@@ -146,7 +146,7 @@ std::vector<ChannelLabel> sixteen_ch_labels(const SixteenChMeaning& m) {
     return v;
 }
 
-std::vector<Presentation> describe_presentations(const MajorSyncInfo& m, bool mono_2ch) {
+std::vector<Presentation> describe_presentations(const MajorSyncInfo& m, bool mono_2ch, unsigned sub1_channels) {
     std::vector<Presentation> out(4);
     const FormatInfo& f = m.format_info;
     const ChannelMeaning& cm = m.channel_meaning;
@@ -206,6 +206,14 @@ std::vector<Presentation> describe_presentations(const MajorSyncInfo& m, bool mo
     case 7: p8.top_substream = 2; p8.substream_mask = 0x7; break;
     }
     if (p8.copy) {
+        // FFmpeg 4.0/4.1: Table 7 has no Cb bit. Accept the extra
+        // rear center in the copy's Table 10 only when the count agrees.
+        const auto a = f.presentation_channel_assignment_6ch;
+        if (p8.copy_of == PresentationKind::Ch6 && p6.present && !p6.copy &&
+            !m.flags_bit11_8ch_alt_table() && (a == 3 || a == 7) &&
+            f.presentation_channel_assignment_8ch == (a | 0x80) &&
+            sub1_channels == p6.channels.size() + 1)
+            push(p6.channels, K::Cb);
         p8.channels = (p8.copy_of == PresentationKind::Ch2) ? p2.channels : p6.channels;
         p8.content = std::string("copy of ") + to_string(p8.copy_of) + " presentation";
     } else {
