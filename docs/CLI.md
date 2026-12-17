@@ -20,9 +20,11 @@ seeking. Use `thd` for elementary TrueHD (including SMPTE headers) or `mka`
 for sequential Matroska (`.mka` or `.mkv`, one Segment, Tracks before Clusters).
 M2TS still requires external extraction.
 
-Matroska selects the first enabled `A_TRUEHD` audio track. Use `--track N` to
-choose a positive decimal Matroska TrackNumber, including a disabled track.
-This is independent of FFmpeg's stream index. Elementary input with `--track`
+Matroska defaults to the first enabled track with `TrackType == 2` and
+`CodecID == "A_TRUEHD"`. Enabled means `FlagEnabled != 0` (default `1` if absent).
+`--track <num>` selects a positive decimal Matroska `TrackNumber` independently
+of FFmpeg's stream index. It can select a disabled track (`FlagEnabled == 0`)
+and fails if the track is missing or is not `A_TRUEHD` audio. Elementary input with `--track`
 returns usage exit 2, including after auto-detection. Selected tracks with
 ContentEncodings are unsupported. Diagnostics go to stderr. Container errors
 return 3 for decode and 1 for the reporting commands.

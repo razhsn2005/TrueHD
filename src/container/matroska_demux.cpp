@@ -106,7 +106,8 @@ bool Demux::close_master() {
 }
 
 bool Demux::begin(uint32_t id, uint64_t size, bool unknown) {
-    if (!stack.empty() && stack.back().id == Cluster && stack.back().unknown && level_one(id))
+    if (!stack.empty() && stack.back().id == Cluster && stack.back().unknown &&
+        (level_one(id) || id == Segment || id == EBML))
         stack.pop_back();
     const auto parent = stack.empty() ? 0 : stack.back().id;
     const auto limit = stack.empty() ? UINT64_MAX : stack.back().end;

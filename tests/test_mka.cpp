@@ -65,6 +65,28 @@ TEST_CASE("mka", "laces_and_unknown_sizes") {
     check(start + body + element(cluster, block(1,0,{6})), expected + B{6});
 }
 
+TEST_CASE("mka", "empty_track") {
+    const auto entries = element(tracks, track(1));
+    const auto timestamp = element(0xe7, {0});
+    for (const auto& body : {entries, entries + element(cluster, timestamp),
+                             entries + id(cluster) + B{255} + timestamp}) {
+        check(header + element(segment, body), {});
+        check(prefix + body, {});
+    }
+}
+
+TEST_CASE("mka", "unknown_cluster_boundaries") {
+    constexpr uint32_t custom = 0x12345678;
+    const auto skipped = element(custom, block(1,0,{9}));
+    check(start + skipped, {});
+    check(start + skipped + block(1,0,{1}), {1});
+    check(start + skipped + element(cluster, block(1,0,{2})), {2});
+    reject(start + id(custom) + B{255});
+    reject(prefix + element(tracks, track(1)) + id(custom) + B{255});
+    reject(start + element(segment, {}));
+    reject(start + header);
+}
+
 TEST_CASE("mka", "selection_and_groups") {
     const auto enc = element(0x6d80, {});
     const auto entries = track(1, {}, "V_TEST", 1) + track(2, enc, "A_OTHER") +
