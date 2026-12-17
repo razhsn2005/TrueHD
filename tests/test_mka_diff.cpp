@@ -104,6 +104,84 @@ void streaming(const std::string& src) {
 }
 } // namespace
 
+TEST_CASE("long_streams", "clock_wrap_and_clusters") {
+    const auto version = run(ff + "-version");
+    if (version.launch_error == ERROR_FILE_NOT_FOUND || version.launch_error == ERROR_PATH_NOT_FOUND)
+        SKIP("ffmpeg unavailable");
+    REQUIRE(version.code == 0);
+    thdtest::ScratchDir dir;
+    REQUIRE(!dir.path.empty());
+    for (unsigned rate : {192000u, 96000u}) {
+        const unsigned samples = rate == 192000 ? 384000 : 144000;
+        // Exercise the low bit on the first ramp. Quantize the other five
+        // to keep the experimental encoder within its declared peak at 192 kHz.
+        Bytes signal;
+        signal.reserve(samples * 18);
+        for (unsigned i = 0; i < samples; ++i)
+            for (unsigned c = 0; c < 6; ++c) {
+                const unsigned phase = (i + c * 101) % 2048;
+                const unsigned slope = c ? (62 - c) * 256 : 16001;
+                const unsigned v = (phase < 1024 ? phase : 2048 - phase) * slope - 8192000;
+                for (unsigned shift : {0u, 8u, 16u})
+                    signal.push_back(static_cast<uint8_t>(v >> shift));
+            }
+        const auto base = (dir.path / to_string(rate)).string();
+        const auto src = quote(base + ".thd"), mka = quote(base + ".mka");
+        REQUIRE(run(ff + "-f s24le -ar " + to_string(rate) +
+                    " -ch_layout \"5.1(side)\" -i - -c:a truehd -strict experimental"
+                    " -ch_layout \"5.1(side)\" -sample_fmt s32p " + src, signal).code == 0);
+        Bytes raw;
+        REQUIRE(thdtest::read_file(base + ".thd", raw));
+        unsigned units = 0, wraps = 0, last = 0;
+        for (size_t p = 0; p < raw.size(); ++units) {
+            REQUIRE(raw.size() - p >= 4);
+            const unsigned len = 2u * ((raw[p] & 15u) * 256 + raw[p+1]);
+            REQUIRE(len >= 4 && len <= raw.size() - p);
+            const unsigned clock = raw[p+2] * 256u + raw[p+3];
+            wraps += clock < last;
+            last = clock;
+            p += len;
+        }
+        CHECK_EQ(units, samples / (rate / 1200));
+        CHECK(wraps >= samples / 65536);
+        const auto mux = ff + "-f truehd -i " + src + " -c copy -cluster_time_limit 100 -f matroska ";
+        REQUIRE(run(mux + mka).code == 0);
+        const auto live = run(mux + "-"); // non-seekable mux produces unknown Segment size
+        REQUIRE(live.code == 0);
+        constexpr std::array<uint8_t,4> segment{0x18,0x53,0x80,0x67};
+        auto size = std::search(live.bytes.begin(), live.bytes.end(), segment.begin(), segment.end());
+        REQUIRE(live.bytes.end() - size > 4);
+        size += 4;
+        const int width = std::countl_zero(*size) + 1;
+        REQUIRE(width <= 8 && live.bytes.end() - size >= width);
+        CHECK(*size == (255 >> (width - 1)) &&
+              std::all_of(size + 1, size + width, [](uint8_t b) { return b == 255; }));
+        constexpr std::array<uint8_t,4> cluster{0x1f,0x43,0xb6,0x75};
+        unsigned clusters = 0;
+        for (auto it = live.bytes.begin(); (it = std::search(it, live.bytes.end(), cluster.begin(), cluster.end()))
+                                              != live.bytes.end(); it += 4)
+            ++clusters;
+        CHECK(clusters > 1);
+        std::printf("%u Hz %u samples %u AUs %u wraps %u Clusters\n", rate, samples, units, wraps, clusters);
+        const auto verify = run(cli + " verify " + mka);
+        std::printf("%s", verify.text().c_str());
+        CHECK(verify.code == 0 && verify.text().find("[WARN]") == std::string::npos);
+        const auto streamed = run(cli + " verify -", live.bytes);
+        CHECK(streamed.code == 0 && streamed.bytes == verify.bytes);
+        for (unsigned bits : {24u,32u}) {
+            const auto opts = " - --format raw --bits " + to_string(bits);
+            const auto ref = run(ff + "-i " + mka + " -f s" + to_string(bits) + "le -");
+            REQUIRE(ref.code == 0 && ref.bytes.size() == samples * 6 * (bits / 8));
+            if (bits == 24)
+                CHECK(ref.bytes == signal);
+            const auto file = run(cli + " decode " + mka + opts);
+            const auto pipe = run(cli + " decode -" + opts, live.bytes);
+            CHECK(file.code == 0 && file.bytes == ref.bytes);
+            CHECK(pipe.code == 0 && pipe.bytes == ref.bytes);
+        }
+    }
+}
+
 TEST_CASE("mka_diff", "containers") {
     for (const auto& tool : {ff,probe}) {
         const auto version = run(tool + "-version");

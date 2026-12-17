@@ -233,6 +233,61 @@ TEST_CASE("pcm", "large_size_calculations") {
     CHECK_EQ(le64(sink.bytes, 120), 24u + big);
 }
 
+TEST_CASE("pcm", "large_headers") {
+    Format f;
+    const auto limit = max_riff_data_bytes(104);
+    CHECK_EQ(limit, 0xffffff9eULL);
+    for (uint64_t n : {limit - 1, limit, limit + 1}) {
+        MemorySink sink;
+        PcmWriter w;
+        REQUIRE(w.open(sink, Container::Wav, f) == WriteStatus::Ok);
+        w.debug_add_virtual_data(n);
+        REQUIRE(w.close() == WriteStatus::Ok);
+        CHECK_EQ(w.promoted_to_rf64(), n > limit);
+        CHECK_EQ(le32(sink.bytes, 4), n > limit ? UINT32_MAX : UINT32_MAX - 1);
+    }
+    for (uint64_t n : {0xfffffff8ULL, 0xffffffffULL, 0x100000000ULL, 0x100000018ULL, 0x600000006ULL}) {
+        for (auto c : {Container::Wav, Container::Rf64, Container::W64}) {
+            MemorySink sink;
+            PcmWriter w;
+            REQUIRE(w.open(sink, c, f) == WriteStatus::Ok);
+            w.debug_add_virtual_data(n);
+            REQUIRE(w.close() == WriteStatus::Ok);
+            const auto& b = sink.bytes;
+            if (c == Container::W64) {
+                REQUIRE(b.size() == 128 + (8 - n % 8) % 8);
+                CHECK(tag(b, 40, "fmt ") && tag(b, 104, "data"));
+                CHECK_EQ(le64(b, 16), b.size() + n);
+                CHECK_EQ(le64(b, 56), 64u);
+                CHECK_EQ(le64(b, 120), 24 + n);
+            } else {
+                REQUIRE(b.size() == 104 + n % 2);
+                CHECK(tag(b, 0, "RF64") && tag(b, 12, "ds64") && tag(b, 96, "data"));
+                CHECK_EQ(le32(b, 4), UINT32_MAX);
+                CHECK_EQ(le32(b, 100), UINT32_MAX);
+                CHECK_EQ(le64(b, 20), b.size() - 8 + n);
+                CHECK_EQ(le64(b, 28), n);
+                CHECK_EQ(le64(b, 36), n / 6);
+            }
+        }
+    }
+}
+
+TEST_CASE("pcm", "counter_overflow") {
+    const int32_t frame[2]{};
+    for (auto c : {Container::Raw, Container::Rf64, Container::W64}) {
+        MemorySink sink;
+        PcmWriter w;
+        REQUIRE(w.open(sink, c, Format{}) == WriteStatus::Ok);
+        CHECK(w.write_frames(frame, SIZE_MAX / 2 + 1) == WriteStatus::TooLarge);
+        const auto initial = sink.bytes;
+        w.debug_add_virtual_data(UINT64_MAX - initial.size() - 1);
+        CHECK(w.write_frames(frame, 1) == WriteStatus::TooLarge);
+        CHECK(sink.bytes == initial);
+        CHECK_EQ(w.frames_written(), 0u);
+    }
+}
+
 TEST_CASE("pcm", "non_seekable_outputs") {
     struct PipeSink : ByteSink {
         std::vector<uint8_t> b;
@@ -249,6 +304,12 @@ TEST_CASE("pcm", "non_seekable_outputs") {
     const std::size_t data = find_chunk(pipe.b, "data");
     REQUIRE(data);
     CHECK_EQ(le32(pipe.b, data + 4), 0xFFFFFFFFu);
+    const auto initial = pipe.b;
+    const auto limit = max_riff_data_bytes(initial.size());
+    w.debug_add_virtual_data(limit - limit % f.block_align());
+    const int32_t frame[2]{};
+    CHECK(w.write_frames(frame, 1) == WriteStatus::TooLarge);
+    CHECK(pipe.b == initial);
     CHECK(w.close() == WriteStatus::Ok);
 }
 

@@ -35,8 +35,9 @@ return 3 for decode and 1 for the reporting commands.
   Atmos signalling (Atmos content is **not** decoded or verified yet),
   timing/FIFO model, integrity counters, per-substream reconstruction results
   (lossless_check, measured peak bits and unused LSBs).
-- `verify` — runs every structural check and reconstructs all substreams.
-  Exit 0 only if everything passes. The last line says whether the
+- `verify` checks structure and reconstructs all substreams. Advisory warnings
+  can accompany exit 0. Protected-block header CRC and Matroska CRC are
+  unchecked. The last line identifies any uncovered tail and whether the
   lossless_check could be compared: `VERIFY PASSED (structure and
   lossless_check)` or `VERIFY PASSED (structure); lossless_check UNVERIFIED
   for N substream(s)` (streams with fewer than two restart points per
@@ -68,9 +69,10 @@ labels or order change, decoding stops before writing the changed frame.
 - **WAV**: RIFF/WAVE. A `JUNK` chunk of the size of an RF64 `ds64` chunk is
   reserved; if the data exceeds the 4 GiB RIFF limit the file is converted
   to RF64 in place when it is closed (EBU Tech 3306). On a pipe, sizes are
-  written as `0xFFFFFFFF` (unknown).
+  written as `0xFFFFFFFF` (unknown). The writer refuses a block that would
+  exceed the RIFF limit including header overhead and padding (exit 4).
 - **RF64**: always RF64 with a `ds64` chunk (64-bit RIFF size, data size,
-  sample count).
+  sample count). Requires seekable output.
 - **W64**: Sony Wave64 (64-bit chunk sizes, GUID chunk IDs). Needs a
   seekable output.
 - **raw**: headerless little-endian PCM in decoder channel order.

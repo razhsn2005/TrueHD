@@ -108,6 +108,21 @@ add_executable(thd-cli tools/cli/main.cpp)
 target_link_libraries(thd-cli PRIVATE thd_core thd_pcm thd_matroska thd_warnings)
 thd_executable_options(thd-cli)
 
+include(GNUInstallDirs)
+install(TARGETS thd-cli thd_decode_example thd thd_core thd_crc
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+if(TARGET thd_shared)
+  install(TARGETS thd_shared
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+endif()
+install(DIRECTORY include/thd DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES README.md NOTICE DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(FILES docs/CLI.md docs/C_API.md docs/DECODING.md docs/ARCHITECTURE.md
+  DESTINATION ${CMAKE_INSTALL_DOCDIR}/docs)
+
 # --- Tests -------------------------------------------------------------------
 include(CTest)
 if(BUILD_TESTING)

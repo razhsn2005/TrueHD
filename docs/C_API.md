@@ -5,6 +5,11 @@ Libraries: `libthd.a` (static) and `libthd.dll` + `libthd.dll.a` (shared;
 define `THD_SHARED` when compiling against the DLL). Built with MinGW-w64
 GCC; the DLL depends only on Windows system libraries.
 
+The 0.5.1 DLL exports 14 `thd_*` functions including `thd_report_init_sized`
+and the legacy `thd_report_init`. Feed elementary FBA bytes to this API.
+Sequential Matroska demuxing lives in the CLI. For static linking use the
+G++ linker with `-l:libthd.a -lthd_core -lthd_crc` in that order.
+
 Example: [`examples/c/thd_decode_example.c`](../examples/c/thd_decode_example.c),
 built as C17 by the default build and run by `ctest` (`c_example`).
 

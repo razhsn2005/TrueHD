@@ -90,7 +90,7 @@ enum class WriteStatus : uint8_t {
     IoError,
     DataLoss,     // a sample does not fit the requested container/valid bits
     NotSeekable,  // W64/RF64 need a seekable output to finalise sizes
-    TooLarge,     // WAV beyond 4 GiB on a non-seekable output
+    TooLarge,     // size overflow or non-seekable WAV beyond the RIFF limit
 };
 const char* to_string(WriteStatus s) noexcept;
 

@@ -34,8 +34,10 @@ its four bytes) must equal the header's `lossless_check`.
 ## Presentations and verification
 
 All substreams are reconstructed once per access unit, whichever
-presentation is output. The lossless check of every substream that tops a
-presentation is verified on every decode.
+presentation is output. Checks cover comparable intervals of substreams
+that top a presentation. Protected-block header CRC is consumed without
+comparison. Matroska input is demuxed upstream by the CLI. Timing comes
+from the elementary stream, including 16-bit clock wraparound.
 
 - `Decoder::next()` returns frames of the presentation chosen in
   `DecoderOptions::presentation` (`Best8`, `Best`, `Ch2/6/8/16`), or
@@ -55,7 +57,7 @@ Intervals cut by stream start, framing loss or a failed segment are
 **The final interval is never verified.** The audio after a substream's last
 restart header has no later restart header, so no lossless_check covers it.
 This is a property of the format, not of the decoder; it can be up to 128
-access units (about 2.7 s at 48 kHz). `DecoderReport::tail_unverified_units`
+access units (about 107 ms at 48 kHz). `DecoderReport::tail_unverified_units`
 and `tail_unverified_samples` give its size, and the CLI never reports
 "lossless verified" without naming it. Bit-exactness of the tail can only be
 established by comparison with the source PCM or an independent decoder.

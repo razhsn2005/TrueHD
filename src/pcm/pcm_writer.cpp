@@ -297,6 +297,18 @@ WriteStatus PcmWriter::open(ByteSink& sink, Container c, const Format& f, std::s
 WriteStatus PcmWriter::write_frames(const int32_t* s, std::size_t frames) {
     if (!open_)
         return WriteStatus::InvalidFormat;
+    const auto align = f_.block_align();
+    if (frames > scratch_.max_size() / align || frames > (UINT64_MAX - data_bytes_) / align)
+        return WriteStatus::TooLarge;
+    // Each frame occupies at least two bytes, so the byte bound also protects frames_.
+    const uint64_t next = data_bytes_ + frames * align;
+    if (c_ == Container::Wav && !sink_->seekable() && next > max_riff_data_bytes(header_bytes_))
+        return WriteStatus::TooLarge;
+    if (c_ != Container::Raw) {
+        const auto pad = c_ == Container::W64 ? pad_w64(next) : pad_riff(next);
+        if (next > UINT64_MAX - header_bytes_ - pad)
+            return WriteStatus::TooLarge;
+    }
     const std::size_t n = frames * f_.channels;
     const unsigned bytes = f_.container_bits / 8;
     // Bits below the valid width (at 24-bit scale) that must be zero.
