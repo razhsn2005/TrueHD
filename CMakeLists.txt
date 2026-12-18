@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(thd VERSION 0.1.0 LANGUAGES C CXX
+project(thd VERSION 0.5.1 LANGUAGES C CXX
         DESCRIPTION "Independent Dolby TrueHD (MLP) codec")
 
 # ---------------------------------------------------------------------------
@@ -70,8 +70,12 @@ add_library(thd_core STATIC
 target_include_directories(thd_core PUBLIC src/core)
 target_link_libraries(thd_core PUBLIC thd_crc PRIVATE thd_warnings)
 
-# --- PCM file output ------------------------------------------------------------
-add_library(thd_pcm STATIC src/pcm/pcm_writer.cpp)
+# --- Elementary encoder and PCM file I/O ---------------------------------------
+add_library(thd_enc STATIC src/enc/bitstream.cpp src/enc/encoder.cpp)
+target_include_directories(thd_enc PUBLIC src/enc)
+target_link_libraries(thd_enc PRIVATE thd_core thd_warnings)
+
+add_library(thd_pcm STATIC src/pcm/pcm_writer.cpp src/pcm/pcm_reader.cpp)
 target_include_directories(thd_pcm PUBLIC src/pcm)
 target_link_libraries(thd_pcm PUBLIC thd_core PRIVATE thd_warnings)
 
@@ -119,7 +123,7 @@ if(TARGET thd_shared)
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 endif()
 install(DIRECTORY include/thd DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(FILES README.md NOTICE DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(FILES README.md NOTICE LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
 install(FILES docs/CLI.md docs/C_API.md docs/DECODING.md docs/ARCHITECTURE.md
   DESTINATION ${CMAKE_INSTALL_DOCDIR}/docs)
 

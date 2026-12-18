@@ -11,8 +11,10 @@ add_executable(thd_tests
   test_decoder.cpp
   test_capi.cpp
   test_pcm.cpp
+  test_pcm_reader.cpp
+  test_encoder.cpp
   test_timeline.cpp)
-target_link_libraries(thd_tests PRIVATE thd thd_pcm thd_core thd_matroska thd_warnings)
+target_link_libraries(thd_tests PRIVATE thd thd_pcm thd_enc thd_core thd_matroska thd_warnings)
 target_compile_definitions(thd_tests PRIVATE THD_VECTOR_DIR="${THD_VECTOR_DIR}"
   THD_CLI_PATH="$<TARGET_FILE:thd-cli>")
 add_dependencies(thd_tests thd-cli)
@@ -20,10 +22,11 @@ thd_executable_options(thd_tests)
 
 set(diff_suites ffprobe_diff ffmpeg_diff ffmpeg_containers)
 if(WIN32)
+  target_link_libraries(thd_tests PRIVATE bcrypt)
   target_sources(thd_tests PRIVATE test_cli_pipes.cpp test_profiles.cpp test_mka_diff.cpp)
   list(APPEND diff_suites cli_pipes cli_io profiles mka_diff long_streams)
 endif()
-foreach(suite bits crc access_unit vectors ${diff_suites} mlp_syntax parser decoder capi pcm timeline mka)
+foreach(suite bits crc access_unit vectors ${diff_suites} mlp_syntax parser decoder capi pcm pcm_reader encoder timeline mka)
   add_test(NAME ${suite} COMMAND thd_tests ${suite})
   set_tests_properties(${suite} PROPERTIES SKIP_RETURN_CODE 77)
 endforeach()
