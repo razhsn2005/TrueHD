@@ -2,34 +2,44 @@
 
 namespace thd::enc {
 
-bool transform(std::span<const int32_t> pcm, Lift lift, Stereo& coded) {
-    if (pcm.size() % 2 || pcm.size() > 2 * coded[0].size())
+// Local channels only. In a four-channel extension, leave C and LFE alone
+// and offer the two lifts on the surround pair.
+bool transform(std::span<const int32_t> pcm, Lift lift, std::span<Plane> coded, unsigned channels) {
+    if ((channels != 2 && channels != 4) || coded.size() < channels ||
+        pcm.size() % channels || pcm.size() / channels > coded[0].size())
         return false;
-    for (unsigned i = 0; i < pcm.size() / 2; ++i) {
-        const auto left = pcm[2 * i], right = pcm[2 * i + 1];
-        if (left < -8388608 || left > 8388607 || right < -8388608 || right > 8388607)
-            return false;
-        const int32_t diff = left - right;
-        coded[0][i] = lift == Lift::LeftMinusRight ? diff : left;
-        coded[1][i] = lift == Lift::RightMinusLeft ? -diff : right;
-        for (auto& channel : coded)
-            if (channel[i] < -8388608 || channel[i] > 8388607)
+    const unsigned left = channels - 2, right = channels - 1;
+    for (unsigned i = 0; i < pcm.size() / channels; ++i) {
+        for (unsigned c = 0; c < channels; ++c) {
+            const auto x = pcm[i * channels + c];
+            if (x < -8388608 || x > 8388607)
                 return false;
+            coded[c][i] = x;
+        }
+        if (lift != Lift::Identity) {
+            const unsigned dest = lift == Lift::LeftMinusRight ? left : right;
+            const int32_t difference = coded[dest][i] - coded[dest ^ 1u][i];
+            if (difference < -8388608 || difference > 8388607)
+                return false;
+            coded[dest][i] = difference;
+        }
     }
     return true;
 }
 
-bool inverse_matches(std::span<const int32_t> pcm, Lift lift, const Stereo& coded,
-                     unsigned start, unsigned count, unsigned q) {
-    if (q > 15 || start > 160 || count > 160 - start || pcm.size() < 2 * (start + count))
+bool inverse_matches(std::span<const int32_t> pcm, Lift lift, std::span<const Plane> coded,
+                     unsigned start, unsigned count, unsigned q, unsigned channels) {
+    if ((channels != 2 && channels != 4) || coded.size() < channels || q > 15 ||
+        start > 160 || count > 160 - start || pcm.size() < channels * (start + count))
         return false;
     if (lift == Lift::Identity)
         return true;
-    const unsigned out = lift == Lift::RightMinusLeft;
+    const unsigned left = channels - 2;
+    const unsigned out = left + (lift == Lift::RightMinusLeft);
     const int64_t mask = -(int64_t{1} << q);
     for (unsigned i = start; i < start + count; ++i) {
-        const int64_t acc = (int64_t{coded[0][i]} + coded[1][i]) * (1 << 18);
-        if (((acc >> 18) & mask) != pcm[2 * i + out])
+        const int64_t acc = (int64_t{coded[left][i]} + coded[left + 1][i]) * (1 << 18);
+        if (((acc >> 18) & mask) != pcm[channels * i + out])
             return false;
     }
     return true;

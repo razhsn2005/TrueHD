@@ -14,6 +14,8 @@ add_executable(thd_tests
   test_pcm_reader.cpp
   test_encoder.cpp
   test_encoder_compress.cpp
+  test_encoder_profiles.cpp
+  test_encoder_timing.cpp
   test_timeline.cpp)
 target_link_libraries(thd_tests PRIVATE thd thd_pcm thd_enc thd_core thd_matroska thd_warnings)
 target_compile_definitions(thd_tests PRIVATE THD_VECTOR_DIR="${THD_VECTOR_DIR}"
@@ -27,7 +29,7 @@ if(WIN32)
   target_sources(thd_tests PRIVATE test_cli_pipes.cpp test_cli_encode.cpp test_profiles.cpp test_mka_diff.cpp)
   list(APPEND diff_suites cli_pipes cli_io cli_encode profiles mka_diff long_streams)
 endif()
-foreach(suite bits crc access_unit vectors ${diff_suites} mlp_syntax parser decoder capi pcm pcm_reader encoder encoder_compress timeline mka)
+foreach(suite bits crc access_unit vectors ${diff_suites} mlp_syntax parser decoder capi pcm pcm_reader encoder encoder_compress encoder_profiles encoder_timing timeline mka)
   add_test(NAME ${suite} COMMAND thd_tests ${suite})
   set_tests_properties(${suite} PROPERTIES SKIP_RETURN_CODE 77)
 endforeach()
