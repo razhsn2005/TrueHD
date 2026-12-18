@@ -71,7 +71,8 @@ target_include_directories(thd_core PUBLIC src/core)
 target_link_libraries(thd_core PUBLIC thd_crc PRIVATE thd_warnings)
 
 # --- Elementary encoder and PCM file I/O ---------------------------------------
-add_library(thd_enc STATIC src/enc/bitstream.cpp src/enc/encoder.cpp)
+add_library(thd_enc STATIC src/enc/bitstream.cpp src/enc/encoder.cpp
+  src/enc/matrix.cpp src/enc/predictor.cpp src/enc/residual.cpp)
 target_include_directories(thd_enc PUBLIC src/enc)
 target_link_libraries(thd_enc PRIVATE thd_core thd_warnings)
 
