@@ -1,7 +1,66 @@
-/build/
-/target/
+# Local reference material and generated vector/oracle output
 /_refs/
 /_out/
+
+# CMake build trees and in-source build products
+/build/
+/build-*/
+/cmake-build-*/
+/target/
+CMakeUserPresets.json
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+install_manifest*.txt
+compile_commands.json
+/.ninja_*
+/build.ninja
+/Makefile
+/tests/Makefile
+resume.txt
+
+# Compiler, linker and coverage output
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.exe
+*.pdb
+*.gcda
+*.gcno
+*.gcov
+
+# Local TrueHD, Matroska and PCM files
+*.thd
+*.truehd
+*.mlp
+*.mka
+*.mkv
 *.wav
 *.w64
-!/tests/data/**/*.wav
+*.rf64
+*.raw
+*.pcm
+*.s16le
+*.s24le
+*.s32le
+*.thd.tmp.*
+
+# Allow intentional small test fixtures
+!/tests/data/**/*
+
+# Python tooling, editor state and OS metadata
+__pycache__/
+*.py[cod]
+/.venv/
+/.vs/
+/.idea/
+/.vscode/
+*.swp
+*~
+Thumbs.db
+Desktop.ini
+.DS_Store

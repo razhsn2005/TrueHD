@@ -13,7 +13,7 @@ Status keys:
 
 Source keys refer to `docs/FEASIBILITY.md` §2.
 
-Last updated: Day 5 (2026-12-05). Toolchain: C++20/C17, MinGW-w64 GCC 16.2, CMake.
+Last updated for v0.5.1 (2026-12-17). Toolchain is C++20/C17, MinGW-w64 GCC 16.2 and CMake.
 
 "Independent vectors" = the four FBA streams from the FFmpeg FATE suite (`atmos.thd`, `truehd_5.1.raw`, `ticket-1726-monocut.thd`, `spdifenc-branch-padding.thd`) plus three Blu-ray streams from the FFmpeg sample archive (`ff7`, `eva`, `vc1`), all produced by commercial encoders.
 
@@ -43,8 +43,8 @@ Last updated: Day 5 (2026-12-05). Toolchain: C++20/C17, MinGW-w64 GCC 16.2, CMak
 | 22 | 8-ch presentation decode | — | IV | Bit-exact vs FFmpeg for 7.1 (`atmos.thd`) and 6.1 (`eva`); lossless_check of `eva` substream 2 |
 | 23 | 16-ch presentation decode (substream 3) | S1 + R2 | IU / AR | Decodes; plausible levels; LFE equals 7.1 LFE. **Unverified**: only one Atmos vector, with a single restart interval (no lossless_check comparison possible) and no independent 16-ch decoder available |
 | 24 | Multi-substream combined presentations | S1 Tables 14–16 | IV (up to 8-ch) | All vectors build presentations across substreams (0+1, 0+1+2); bit-exact vs FFmpeg |
-| 25 | 44.1/48/88.2/96/176.4/192 kHz | S1 Table 3 | IV (48 kHz) / IU (others) | All rates are parsed and decoded (rate only changes the access-unit length); only 48 kHz FBA streams are available as independent vectors |
-| 26 | 16/20/24-bit | — | IV (16-in-24, 24) / IU (20) | Decoder output is 24-bit; 16-bit and 20-in-24 output written only when lossless. FF7/Eva (16-bit material) written as 16-bit files are bit-exact vs FFmpeg. No 20-bit independent vector |
+| 25 | 44.1/48/88.2/96/176.4/192 kHz | S1 Table 3 | IV (48 kHz real, 96/192 kHz synthetic) / IU (other rates) | Independent FBA vectors are 48 kHz. FFmpeg-generated 96/192 kHz 5.1(side) passed the profile and long-stream checks below |
+| 26 | 16/20/24-bit | — | IV | Real 5.1(side) vectors use 16 significant bits. Real `atmos.thd` uses 20 significant bits in the 24-bit path. Full 24-bit precision was verified with FFmpeg-generated 5.1(side) |
 | 27 | Streaming decoder API | — | IV | `thd::Decoder` push/next/next_unit; chunked = whole; output bit-exact vs FFmpeg |
 | 28 | Error recovery / resync | S1 §2.8 | IU | Resync, concealment, measured gap fill (timeline preserved, all undamaged samples identical to the clean decode), lost intervals marked unverifiable; tested by corrupting independent vectors. No independently damaged reference streams |
 | 29 | MLP FBB (DVD-Audio) syntax | S3 (L) | NI | Out of scope. FBB streams are detected and skipped, never mis-parsed (tested on `luckynight-partial.mlp`) |
@@ -63,13 +63,68 @@ Last updated: Day 5 (2026-12-05). Toolchain: C++20/C17, MinGW-w64 GCC 16.2, CMak
 | 42 | Atmos encoder: backward-compatible presentations | S8 | NI | Via BS.2127 renderer (not Dolby-identical) |
 | 43 | Renderer (BS.2127-based), layouts 5.1 … 9.1.6 | S8 | NI | |
 | 44 | CLI | — | PI | `info`, `verify`, `inspect`, `scan`, `decode` (WAV/W64/RF64/raw, all presentations, exit codes). Encode/render: later days |
-| 45 | C API | — | PI (decoder) | `include/thd/thd.h`: opaque handle, versioned structs, frames, labels, report; static lib + DLL; C17 header test and C example run in CTest; bit-exact vs C++ decoder. No encoder/renderer API yet |
+| 45 | C API | — | IV (decoder ABI) | `thd_report_init` is frozen at the v0.5.0 size of 168 bytes. `thd_report_init_sized` initializes the current 184-byte layout. C17 header/example and legacy-buffer guard tests exercise the static and DLL interfaces. `libthd.dll` exports exactly 14 `thd_*` symbols |
 | 46 | Fuzzing | — | NI | |
 | 47 | Dolby conformance suite | S4 | AL | Licensed |
 | 48 | Hardware (AVR / BD player) interoperability | — | AI | Needs user's equipment |
 | 49 | WAV output (RIFF, WAVE_FORMAT_EXTENSIBLE, masks) | Microsoft WAVE / EXTENSIBLE | IV | Byte-level header tests; FFmpeg reads back bit-exact with correct layout on all 7 vectors |
-| 50 | RF64 output (ds64, in-place promotion from WAV) | EBU Tech 3306 | IV (small) / IU (> 4 GiB) | Header fields tested; FFmpeg reads back bit-exact. Sizes above 4 GiB tested by simulated sizes only (no multi-GB fixture) |
-| 51 | W64 output | Sony Wave64 | IV (small) / IU (> 4 GiB) | GUIDs, 64-bit sizes, 8-byte alignment tested; FFmpeg reads back bit-exact |
+| 50 | RF64 output and in-place promotion from WAV | EBU Tech 3306 | IV (small PCM and sparse large-file headers) | FFmpeg reads small outputs bit-exact. The Day 09 sparse probe validated RF64 sizes and seekable WAV auto-promotion. Non-seekable WAV returned `TooLarge` with header only |
+| 51 | W64 output | Sony Wave64 | IV (small PCM and sparse large-file headers) | GUIDs, 64-bit sizes and 8-byte alignment tested. FFmpeg reads small outputs bit-exact. Day 09 verified large offsets, sizes and tail bytes |
 | 52 | All-presentations single-pass decode | — | IV | Each presentation equals its individual decode; 2/6/8-ch outputs bit-exact vs FFmpeg |
 | 53 | Timeline: splices, gaps, zero_samples, concealment | S1 §2.7 | IU | Splice vector: discontinuity reported, not filled; damage: measured fill. zero_samples has no independent vector |
 | 54 | Error/exit-code reporting | — | IU | Exit codes 0/2–7/10–13 documented; lossless failure reproduced by a crafted bit change with repaired parity/CRC |
+| 55 | Short segments and dependency-aware concealment | — | IU | A short segment reporting `SamplesMismatch` preserves available rows and zero-fills missing rows. Concealment and check validity follow `substream_mask` dependencies, including presentation copies, without adding a timeline gap |
+| 56 | `Cb` assignment for copied six-channel presentations | S1 Table 10 | IV (synthetic) | FFmpeg-generated 4.0 and 4.1 validate center-back speaker masks `0x107` and `0x10F` |
+| 57 | Sequential Matroska `.mka` / `.mkv` demux | RFC 9559 | IV (sequential subset) | `A_TRUEHD` audio, `--input-format`, and explicit `--track` TrackNumber. Supports Xiph, fixed and EBML lacing and unknown-size Segment/Cluster streaming. 21/21 remux and 6/6 original MKV PCM comparisons matched FFmpeg. Unit checks cover zero-block tracks and unknown-size Cluster boundaries |
+| 58 | Multi-second 16-bit clock wraparound | S1 §2.7 | IV (synthetic) | 24-bit 5.1(side) multi-Cluster `.mka` at 192 kHz for 2.0 s (6 wraps, 25 Clusters) and 96 kHz for 1.5 s (3 wraps, 15 Clusters). File and stdin verified and all 8 raw comparisons matched FFmpeg |
+
+## Large-file PCM evidence
+
+`src/pcm/pcm_writer.cpp:300–311` checks scratch capacity, cumulative bytes,
+header/padding and non-seekable RIFF limits before writing. The CLI maps
+`TooLarge` to exit 4. Windows `FileSink` uses `_fseeki64` at line 258.
+Unit coverage includes `0xFFFFFF9E` and adjacent values, `0xFFFFFFF8`,
+`0xFFFFFFFF`, `0x100000000`, `0x100000018`, `0x600000006` and a sample
+count above 32 bits.
+
+Day 09 used a one-shot Windows `FSCTL_SET_SPARSE` probe to validate headers
+and tail bytes at large offsets. Sustained real-time disk I/O remains unverified.
+
+| Request | File bytes | Verified fields |
+|---|---:|---|
+| RF64 | 4294967424 | `ds64` RIFF 4294967416, data 4294967320, samples 536870915 |
+| W64 | 4294967448 | RIFF 4294967448, `fmt` 64, data 4294967344, samples 536870915 |
+| Seekable WAV | 4294967424 | Auto-promoted to RF64 with the same `ds64` fields |
+| Non-seekable WAV | Header only | `TooLarge` on the attempted append after virtual 4 GiB |
+
+## Six rate/depth profiles
+
+| kHz | Significant bits | 5.1 back | 5.1(side) | 7.1 |
+|---:|---:|---|---|---|
+| 48 | 16 | Unit-tested only | Real and FFmpeg synthetic | Unverified |
+| 48 | 24 | Unit-tested only | FFmpeg synthetic | Unverified at full precision. Real `atmos.thd` exercises 20 bits |
+| 96 | 16 | Unit-tested only | FFmpeg synthetic | Unverified |
+| 96 | 24 | Unit-tested only | FFmpeg synthetic | Unverified |
+| 192 | 16 | Unit-tested only | FFmpeg synthetic | Outside six-channel target |
+| 192 | 24 | Unit-tested only | FFmpeg synthetic | Outside six-channel target |
+
+Back-layout tests cover layout assignment and PCM writing. Real 48/16 side
+vectors are `truehd_5.1.raw`, `samples/ff7.thd` and `samples/vc1.thd`.
+The 15 open independent-vector cells, in kHz/significant bits, are
+
+- **5.1 back (6)** — 48/16, 48/24, 96/16, 96/24, 192/16, 192/24.
+- **7.1 (4)** — 48/16, 96/16, 96/24 and full-precision 48/24.
+- **5.1(side) (5)** — 48/24, 96/16, 96/24, 192/16, 192/24.
+
+## Scope boundaries
+
+Atmos/OAMD, independent 16-ch EC validation, FBB/DVD-Audio, encoding, DRC,
+seeking/Cues, muxing, protected-block CRC verification, Matroska CRC
+validation and standalone non-sparse sustained decode above 4 GiB are
+outside this evidence. Protected-block CRC is consumed and Matroska CRC
+elements are skipped.
+
+Evidence is recorded in [Day 07a](reports/day07a.md),
+[Day 07b ABI](reports/day07b_abi.md), [Day 07b decoder](reports/day07b_decoder.md),
+[Day 08a](reports/day08a_profiles.md), [Day 08b](reports/day08b_mka.md),
+[Day 08b follow-up](reports/day08b_followup.md) and [Day 09](reports/day09_release_check.md).
