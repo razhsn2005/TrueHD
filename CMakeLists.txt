@@ -110,7 +110,7 @@ target_include_directories(thd_matroska PUBLIC src/container)
 target_link_libraries(thd_matroska PRIVATE thd_warnings)
 
 add_executable(thd-cli tools/cli/main.cpp)
-target_link_libraries(thd-cli PRIVATE thd_core thd_pcm thd_matroska thd_warnings)
+target_link_libraries(thd-cli PRIVATE thd_core thd_pcm thd_enc thd_matroska thd_warnings)
 thd_executable_options(thd-cli)
 
 include(GNUInstallDirs)

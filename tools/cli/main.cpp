@@ -3,13 +3,16 @@
 //   info     stream configuration, presentations, integrity, timing summary
 //   verify   all structural checks; exit status 0 only if everything passes
 //   inspect  per access unit / substream / block listing (--detailed for blocks)
-// decode, encode and render are added on later days.
+//   decode   TrueHD to PCM
+//   encode   seekable PCM to elementary TrueHD
+#include <cerrno>
 #include <charconv>
 #include "matroska_demux.hpp"
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <array>
@@ -28,6 +31,8 @@
 #endif
 
 #include "decoder.hpp"
+#include "encoder.hpp"
+#include "pcm_reader.hpp"
 #include "pcm_writer.hpp"
 #include "parser.hpp"
 #include "presentation.hpp"
@@ -45,8 +50,21 @@ int usage() {
                  "  thd-cli scan    <file|->\n"
                  "  thd-cli decode  <file|-> <out|-> [options]\n"
                  "  thd-cli decode  <file|-> <directory> --all-presentations [options]\n"
+                 "  thd-cli encode  <pcm-file> -o <file.thd> [options]\n"
                  "\n"
-                 "all commands: --input-format auto|thd|mka  --track <Matroska TrackNumber>\n"
+                 "encode options:\n"
+                 "  --mode literal|compressed  (default compressed)\n"
+                 "  --input-format auto|raw    (auto detects WAV/RF64/W64)\n"
+                 "  raw requires --rate 48000|96000|192000 --channels N --bits 16|24|32 --layout NAME\n"
+                 "  raw is signed little-endian in WAVE speaker order, 32-bit requires 8 zero low bits\n"
+#if __has_include("pacer.hpp")
+                 "  --layout stereo|5.1-side|5.1-back|7.1  (7.1 up to 96000 Hz)\n"
+                 "  --cadence 8..128 (default 8)  --max-peak N (1/16 bit/sample)  --variable-pacing\n"
+#else
+                 "  --layout stereo\n"
+#endif
+                 "\n"
+                 "TrueHD input: --input-format auto|thd|mka  --track <Matroska TrackNumber>\n"
                  "decode options:\n"
                  "  --presentation best8|best|2|6|8|16  (default best8: largest 2/6/8-ch)\n"
                  "  --all-presentations   write <dir>/<stem>.<2ch|6ch|8ch|16ch>.<ext>, one pass\n"
@@ -60,7 +78,7 @@ int usage() {
                  "  --require-verified    exit 13 if any substream's lossless_check could not be compared\n"
                  "\n"
                  "exit codes: 0 clean, 2 usage, 3 input I/O, 4 output I/O, 5 no TrueHD stream,\n"
-                 "  6 presentation not available, 7 data would be lost at --bits,\n"
+                 "  6 presentation not available, 7 data would be lost at --bits, 8 encoding failed,\n"
                  "  10 warnings (junk/truncation/splices), 11 concealment, 12 lossless_check failed,\n"
                  "  13 lossless_check not comparable (only with --require-verified)\n");
     return 2;
@@ -560,6 +578,7 @@ enum ExitCode : int {
     kExitNoStream = 5,       // no Dolby TrueHD (FBA) stream found
     kExitPresentation = 6,   // requested presentation not signalled / layout changed mid-stream
     kExitDataLoss = 7,       // samples do not fit the requested --bits (nothing was truncated)
+    kExitEncode = 8,
     kExitWarnings = 10,      // audio intact; leading junk, truncated tail or splices reported
     kExitConcealed = 11,     // silence substituted for damaged or lost audio
     kExitLosslessFail = 12,  // a lossless_check failed: output differs from the encoded audio
@@ -614,6 +633,221 @@ std::FILE* open_output(std::FILE* input, const char* path) {
     (void)input;
     return std::fopen(path, "wb");
 #endif
+}
+
+// A sibling file keeps publication on one filesystem. Exclusive creation
+// ensures a failed write can only remove a file created by this command.
+bool publish_thd(const std::filesystem::path& dest, std::span<const uint8_t> bytes) {
+    namespace fs = std::filesystem;
+    for (unsigned attempt = 0; attempt < 64; ++attempt) {
+        auto tmp = dest;
+        tmp += ".tmp." + std::to_string(attempt);
+#ifdef _WIN32
+        auto* file = _wfopen(tmp.c_str(), L"wbx");
+#else
+        auto* file = std::fopen(tmp.c_str(), "wbx");
+#endif
+        if (!file) {
+            if (errno == EEXIST)
+                continue;
+            return false;
+        }
+        const bool written = std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+        std::error_code ec;
+        if (std::fclose(file) == 0 && written) {
+            fs::rename(tmp, dest, ec);
+            if (!ec)
+                return true;
+        }
+        fs::remove(tmp, ec);
+        return false;
+    }
+    return false;
+}
+
+int pcm_error(pcm::ReadStatus status) {
+    using R = pcm::ReadStatus;
+    const char* reason = "invalid PCM format or missing raw parameters";
+    switch (status) {
+    case R::InvalidLayout: reason = "missing or inconsistent speaker layout"; break;
+    case R::Truncated: reason = "truncated PCM or incomplete frame"; break;
+    case R::DataLoss: reason = "nonzero unused PCM bits"; break;
+    case R::IoError: reason = "cannot read seekable PCM input"; break;
+    default: break;
+    }
+    std::fprintf(stderr, "encode: %s\n", reason);
+    return status == R::DataLoss ? kExitDataLoss : kExitInputIo;
+}
+
+int encode_error(const enc::Encoder& encoder, enc::EncodeStatus status) {
+    using E = enc::EncodeStatus;
+    if (status == E::Unsupported) {
+        std::fprintf(stderr, "encode: unsupported rate, depth, layout, cadence or peak limit\n");
+        return kExitUsage;
+    }
+#if __has_include("pacer.hpp")
+    if (const auto& failure = encoder.failed_unit()) {
+        const auto& u = *failure;
+        const char* reason = status == E::DeadlineMissed ? "DeadlineMissed" :
+                             status == E::TooLarge ? "TooLarge" :
+                             status == E::FifoOverflow ? "FifoOverflow" : "RateLimit";
+        std::fprintf(stderr, "encode: %s at AU %llu (%u bytes, dt=%llu, deadline=%llu, FIFO=%llu, required=%llu bit/s)\n",
+                     reason, ull(u.index), u.bytes, ull(u.dt), ull(u.deadline), ull(u.queued_bytes), ull(u.required_bps));
+        return kExitEncode;
+    }
+#else
+    (void)encoder;
+#endif
+    std::fprintf(stderr, "encode: %s\n", status == E::Empty ? "empty PCM input" : "cannot encode PCM losslessly");
+    return kExitEncode;
+}
+
+int cmd_encode(int argc, char** argv) {
+    using R = pcm::ReadStatus;
+    using E = enc::EncodeStatus;
+    const char* in = nullptr;
+    const char* out = nullptr;
+    unsigned rate = 0, channels = 0, bits = 0;
+    uint32_t mask = 0;
+    bool raw = false;
+    auto mode = enc::Mode::Compressed;
+#if __has_include("pacer.hpp")
+    enc::PacingOptions pacing;
+#endif
+    for (int i = 0; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (!arg.starts_with('-')) {
+            if (in)
+                return usage();
+            in = argv[i];
+            continue;
+        }
+#if __has_include("pacer.hpp")
+        if (arg == "--variable-pacing") {
+            pacing.variable_pacing = true;
+            continue;
+        }
+#endif
+        if (++i == argc)
+            return usage();
+        const std::string_view value = argv[i];
+        if (arg == "-o") {
+            if (out || value.empty() || value == "-")
+                return usage();
+            out = argv[i];
+        } else if (arg == "--input-format") {
+            if (value != "auto" && value != "raw")
+                return usage();
+            raw = value == "raw";
+        } else if (arg == "--mode") {
+            if (value == "literal") mode = enc::Mode::Literal;
+            else if (value == "compressed") mode = enc::Mode::Compressed;
+            else return usage();
+        } else if (arg == "--layout") {
+            if (value == "stereo") mask = 0x003;
+#if __has_include("pacer.hpp")
+            else if (value == "5.1-side") mask = 0x60f;
+            else if (value == "5.1-back") mask = 0x03f;
+            else if (value == "7.1") mask = 0x63f;
+#endif
+            else return usage();
+        } else {
+            unsigned number = 0;
+            const auto end = value.data() + value.size();
+            const auto result = std::from_chars(value.data(), end, number);
+            if (result.ec != std::errc{} || result.ptr != end || !number)
+                return usage();
+            if (arg == "--rate") rate = number;
+            else if (arg == "--channels") channels = number;
+            else if (arg == "--bits" && (number == 16 || number == 24 || number == 32)) bits = number;
+#if __has_include("pacer.hpp")
+            else if (arg == "--cadence") pacing.major_cadence = number;
+            else if (arg == "--max-peak") pacing.max_peak = number;
+#endif
+            else return usage();
+        }
+    }
+    if (!in || !out)
+        return usage();
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(open_input(in), std::fclose);
+    if (!file)
+        return kExitInputIo;
+    if (!safe_output_path(in, out)) {
+        std::fprintf(stderr, "encode: unsafe output path %s\n", out);
+        return kExitOutputIo;
+    }
+
+    // A recognizable container always goes through the bounded reader.
+    // --input-format raw disambiguates PCM beginning with a RIFF signature.
+    if (!raw) {
+        char tag[4]{};
+        const auto n = std::fread(tag, 1, sizeof(tag), file.get());
+        if (std::ferror(file.get()))
+            return pcm_error(R::IoError);
+        const std::string_view id(tag, n);
+        raw = id != "RIFF" && id != "RF64" && id != "riff";
+    }
+    pcm::PcmReader reader;
+    R opened;
+    if (raw) {
+        if (!rate || !channels || !bits || !mask) {
+            std::fprintf(stderr, "encode: raw input requires --rate, --channels, --bits and --layout\n");
+            return kExitUsage;
+        }
+        using F = pcm::RawFormat;
+        const auto format = bits == 16 ? F::S16LE : bits == 24 ? F::S24LE : F::S32LE;
+        opened = reader.open_raw(file.get(), format, rate, mask);
+    } else {
+        opened = reader.open(file.get(), mask);
+    }
+    if (opened != R::Ok)
+        return pcm_error(opened);
+    const auto& fmt = reader.format();
+    if ((channels && channels != fmt.channels) || (rate && rate != fmt.sample_rate) ||
+        (bits && bits != fmt.container_bits)) {
+        std::fprintf(stderr, "encode: PCM format disagrees with supplied options\n");
+        return kExitUsage;
+    }
+    enc::Config config{fmt.sample_rate, fmt.channels, fmt.valid_bits, mode};
+#if __has_include("pacer.hpp")
+    using L = enc::Layout;
+    for (auto layout : {L::Stereo, L::Surround51Side, L::Surround51Back, L::Surround71}) {
+        if (enc::topology(layout)->wave_mask == fmt.channel_mask)
+            config.layout = layout;
+    }
+    if (enc::topology(config.layout)->wave_mask != fmt.channel_mask)
+        return pcm_error(R::InvalidLayout);
+    enc::Encoder encoder(config, pacing);
+    const unsigned cadence = pacing.major_cadence;
+#else
+    enc::Encoder encoder(config);
+    const unsigned cadence = 8;
+#endif
+    if (encoder.status() != E::Ok)
+        return encode_error(encoder, encoder.status());
+    const auto frames = reader.frames_remaining();
+    std::vector<int32_t> batch(4096 * fmt.channels);
+    std::vector<uint8_t> bytes;
+    while (reader.frames_remaining()) {
+        std::size_t count = 0;
+        if (auto r = reader.read_frames(batch, count); r != R::Ok)
+            return pcm_error(r);
+        if (auto r = encoder.push(std::span(batch).first(count * fmt.channels), bytes); r != E::Ok)
+            return encode_error(encoder, r);
+    }
+    if (auto r = encoder.finish(bytes); r != E::Ok)
+        return encode_error(encoder, r);
+    MajorSyncInfo major;
+    if (parse_major_sync(std::span(bytes).subspan(kMlpSyncHeaderBytes), major) != Status::Ok)
+        return kExitEncode;
+    if (!publish_thd(out, bytes)) {
+        std::fprintf(stderr, "encode: cannot publish %s\n", out);
+        return kExitOutputIo;
+    }
+    const auto units = encoder.units_written();
+    std::fprintf(stderr, "encoded %llu frames, %llu AUs, %llu majors, peak_data_rate=%u, flags=0x%04X, %zu bytes\n",
+                 ull(frames), ull(units), ull(1 + (units - 1) / cadence), major.peak_data_rate, major.flags, bytes.size());
+    return kExitClean;
 }
 
 struct OutputTarget {
@@ -988,6 +1222,8 @@ int main(int argc, char** argv) {
     if (argc < 3)
         return usage();
     const std::string cmd = argv[1];
+    if (cmd == "encode")
+        return cmd_encode(argc - 2, argv + 2);
 #ifdef _WIN32
     if (std::strcmp(argv[2], "-") == 0 && _setmode(_fileno(stdin), _O_BINARY) == -1) {
         std::perror("stdin");
