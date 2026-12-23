@@ -1,10 +1,28 @@
 # thd — an independent Dolby TrueHD (MLP) codec
 
-Research-grade Dolby TrueHD decoder (MLP, FBA syntax). The [CLI](docs/CLI.md)
+Research-grade Dolby TrueHD encoder and decoder (MLP, FBA syntax). The [CLI](docs/CLI.md)
 reads elementary `.thd` and sequential Matroska `.mka` / `.mkv` with
 `A_TRUEHD` audio from files or stdin. Use `--input-format auto|thd|mka`
 and optional Matroska `--track <TrackNumber>`. The [C API](docs/C_API.md)
 accepts elementary bytes. No FFmpeg or Matroska library is linked.
+
+## Encode coverage
+
+The `encode` command reads seekable WAV, RF64, W64 or raw PCM and writes
+elementary `.thd`. The 22 tested profiles pair 16- and 24-bit PCM with
+stereo, 5.1 side, and 5.1 back at 48, 96, and 192 kHz. The 7.1 layout is
+tested at 48 and 96 kHz. Nested presentations preserve direct channel
+subsets. The encoder defaults to lossless compression and automatically
+selects FIFO pacing for bursts that exceed the constant-lead rate budget.
+
+```powershell
+thd-cli encode input.wav -o output.thd
+thd-cli verify output.thd
+thd-cli decode output.thd roundtrip.wav --bits 24
+```
+
+See the [CLI guide](docs/CLI.md#encode) for raw input, pacing controls and
+failure diagnostics. See [release notes](RELEASE_NOTES.md) for 0.6.0.
 
 ## Decode coverage
 
@@ -19,7 +37,7 @@ Independent stream coverage remains incomplete (kHz/bits).
 - **5.1(side)** needs 48/24, 96/16, 96/24, 192/16 and 192/24.
 
 Outside verified scope are Atmos/OAMD decoding and rendering, experimental
-16-channel EC reconstruction, FBB/DVD-Audio, encoding, DRC application,
+16-channel EC reconstruction, FBB/DVD-Audio, DRC application,
 seeking via Cues and muxing. Protected-block header CRC is read without
 comparison. Matroska CRC elements are skipped.
 

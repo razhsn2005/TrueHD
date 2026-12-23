@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(thd VERSION 0.5.1 LANGUAGES C CXX
+project(thd VERSION 0.6.0 LANGUAGES C CXX
         DESCRIPTION "Independent Dolby TrueHD (MLP) codec")
 
 # ---------------------------------------------------------------------------
@@ -125,7 +125,7 @@ if(TARGET thd_shared)
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 endif()
 install(DIRECTORY include/thd DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(FILES README.md NOTICE LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(FILES README.md RELEASE_NOTES.md NOTICE LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
 install(FILES docs/CLI.md docs/C_API.md docs/DECODING.md docs/ARCHITECTURE.md
   DESTINATION ${CMAKE_INSTALL_DOCDIR}/docs)
 
